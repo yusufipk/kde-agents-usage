@@ -17,6 +17,7 @@ ColumnLayout {
     property string lastError: ""
     // True while the popup is open; drives the relative-time clock
     property bool active: false
+    property bool hasSources: true
     signal refreshRequested()
 
     readonly property var providers: (usage && Array.isArray(usage.providers)) ? usage.providers.filter(p => !!p) : []
@@ -62,9 +63,11 @@ ColumnLayout {
     function windowLabel(w) {
         switch (w.key) {
         case "session":
-            return i18n("5 hours");
+            return w.model ? i18n("5 hours · %1", w.model) : i18n("5 hours");
         case "weekly":
-            return i18n("Weekly");
+            return w.model ? i18n("Weekly · %1", w.model) : i18n("Weekly");
+        case "monthly":
+            return w.model ? i18n("Monthly · %1", w.model) : i18n("Monthly");
         case "weekly_scoped":
             return w.model ? i18n("Weekly · %1", w.model) : i18n("Weekly");
         default:
@@ -92,6 +95,20 @@ ColumnLayout {
             return i18n("Connection error: %1", detail || "");
         case "bad_credentials":
             return i18n("Credentials file is unreadable or corrupt");
+        case "proxy_bad_url":
+            return i18n("Enter a valid HTTP or HTTPS panel address in settings");
+        case "proxy_no_key":
+            return i18n("Management key file is missing, empty or unreadable");
+        case "proxy_key_permissions":
+            return i18n("Management key file must belong to you and be readable only by you (chmod 600)");
+        case "proxy_invalid_key":
+            return i18n("Management key was rejected or remote management is disabled");
+        case "proxy_no_index":
+            return i18n("Server account is missing its auth index");
+        case "proxy_no_accounts":
+            return i18n("No enabled Codex or Claude accounts found on the server");
+        case "proxy_bad_response":
+            return i18n("The server returned an unsupported quota response");
         default:
             return detail || i18n("Unknown error");
         }
@@ -148,8 +165,8 @@ ColumnLayout {
         Layout.bottomMargin: Kirigami.Units.gridUnit * 2
         visible: !limits.hasData && !limits.loading
         iconName: limits.lastError ? "data-error" : "speedometer"
-        text: limits.lastError ? i18n("Could not fetch limits") : i18n("No data yet")
-        explanation: limits.plain(limits.lastError)
+        text: !limits.hasSources ? i18n("No quota source enabled") : limits.lastError ? i18n("Could not fetch limits") : i18n("No data yet")
+        explanation: !limits.hasSources ? i18n("Choose quota sources in the widget settings") : limits.plain(limits.lastError)
         helpfulAction: QQC2.Action {
             icon.name: "view-refresh"
             text: i18n("Try again")
@@ -165,12 +182,24 @@ ColumnLayout {
 
             required property var modelData
             required property int index
+            property bool accountRevealed: false
+            readonly property string accountTitle: accountRevealed && modelData.accountLabel
+                ? modelData.accountProvider + " · " + modelData.accountLabel + " (CLI Proxy API)"
+                : modelData.name || modelData.id || ""
             readonly property var windows: modelData.windows || []
             readonly property string errorMessage: modelData.errorCode ? limits.errorText(modelData.errorCode, modelData.errorDetail) : ""
             readonly property string staleHint: limits.plain(errorMessage) || i18n("Live data unavailable, showing cached values")
 
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
+
+            Connections {
+                target: limits
+                function onActiveChanged() {
+                    if (!limits.active)
+                        providerItem.accountRevealed = false;
+                }
+            }
 
             Kirigami.Separator {
                 Layout.fillWidth: true
@@ -185,10 +214,30 @@ ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
 
                 PlasmaExtras.Heading {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     level: 3
-                    text: providerItem.modelData.name || providerItem.modelData.id || ""
+                    text: providerItem.accountTitle
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
+
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: !!providerItem.modelData.accountLabel
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: providerItem.accountRevealed = !providerItem.accountRevealed
+                    }
+                }
+
+                PlasmaComponents3.ToolButton {
+                    visible: !!providerItem.modelData.accountLabel
+                    icon.name: providerItem.accountRevealed ? "view-hidden" : "view-visible"
+                    text: providerItem.accountRevealed ? i18n("Hide account") : i18n("Reveal account")
+                    display: PlasmaComponents3.AbstractButton.IconOnly
+                    onClicked: providerItem.accountRevealed = !providerItem.accountRevealed
+                    PlasmaComponents3.ToolTip.text: text
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
 
                 Rectangle {
@@ -208,10 +257,6 @@ ColumnLayout {
                         color: Kirigami.Theme.highlightColor
                         font: Kirigami.Theme.smallFont
                     }
-                }
-
-                Item {
-                    Layout.fillWidth: true
                 }
 
                 RowLayout {
@@ -238,6 +283,33 @@ ColumnLayout {
 
                     PlasmaComponents3.ToolTip.text: providerItem.staleHint
                     PlasmaComponents3.ToolTip.visible: staleHover.hovered
+                    PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
+                }
+
+                // The panel no longer matches what fetch_usage.py looks for
+                RowLayout {
+                    visible: !!providerItem.modelData.panelChanged
+                    spacing: Math.round(Kirigami.Units.smallSpacing / 2)
+
+                    Kirigami.Icon {
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                        source: "data-warning"
+                        color: Kirigami.Theme.neutralTextColor
+                    }
+
+                    PlasmaComponents3.Label {
+                        text: i18nc("request settings could not be read from the panel", "panel changed")
+                        color: Kirigami.Theme.disabledTextColor
+                        font: Kirigami.Theme.smallFont
+                    }
+
+                    HoverHandler {
+                        id: panelHover
+                    }
+
+                    PlasmaComponents3.ToolTip.text: i18n("Could not read the Claude request settings from the CLI Proxy API panel, so the last known ones are used. The widget needs an update.")
+                    PlasmaComponents3.ToolTip.visible: panelHover.hovered
                     PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
             }
@@ -336,6 +408,38 @@ ColumnLayout {
                         font: Kirigami.Theme.smallFont
                         elide: Text.ElideRight
                     }
+                }
+            }
+
+            // Manual limit resets the account can still spend
+            RowLayout {
+                id: resetRow
+                readonly property real endsAt: Date.parse(providerItem.modelData.resetCreditsEndAt || "")
+                // Red once the earliest reset expires within a week
+                readonly property color tone: !isNaN(endsAt) && endsAt - limits.now < 7 * 24 * 3600 * 1000
+                    ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.disabledTextColor
+
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                visible: typeof providerItem.modelData.resetCredits === "number"
+                spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    source: "view-refresh"
+                    color: resetRow.tone
+                }
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: {
+                        const count = i18np("%1 limit reset left", "%1 limit resets left", providerItem.modelData.resetCredits || 0);
+                        return isNaN(resetRow.endsAt) ? count : i18nc("reset count, expiry date", "%1 · expires %2", count, Qt.locale().toString(new Date(resetRow.endsAt), Locale.ShortFormat));
+                    }
+                    color: resetRow.tone
+                    font: Kirigami.Theme.smallFont
+                    elide: Text.ElideRight
                 }
             }
         }

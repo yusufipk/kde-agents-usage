@@ -7,20 +7,29 @@ so the plasmoid needs nothing beyond python3.
 
 Output: {"fetchedAt": ISO, "providers": [Provider, ...]} where a Provider is
 {id, name, plan, ok, stale, errorCode, errorDetail,
-windows: [{key, model, usedPercent, resetsAt}]}. Error codes and window keys
+windows: [{key, model, usedPercent, resetsAt}], resetCredits, resetCreditsEndAt},
+where resetCredits is how many manual limit resets the account has left and
+resetCreditsEndAt when the earliest of them expires (both null when the service
+does not report them). Error codes and window keys
 are turned into localised text by the QML side.
 The last good result per provider is cached, so a failed fetch still shows the
 previous numbers with stale=true.
 """
 
 import base64
+import argparse
 import fcntl
+import hashlib
+import http.client
 import json
 import os
+import re
+import stat
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -31,8 +40,41 @@ CODEX_AUTH = os.path.join(CODEX_HOME, "auth.json")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agents-usage")
 CACHE_FILE = os.path.join(CACHE_DIR, "limits-v2.json")
 
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+PANEL_PROFILE_FILE = os.path.join(CACHE_DIR, "panel-profile.json")
+CREDITS_FILE = os.path.join(CACHE_DIR, "reset-credits.json")
+# Reset credits change rarely and each read is one more request on a rate
+# limited endpoint, so they are read at most once an hour per account.
+CREDITS_MAX_AGE = 3600
+
+CLAUDE_API = "https://api.anthropic.com"
+CLAUDE_USAGE_URL = CLAUDE_API + "/api/oauth/usage"
+# Banked limit-reset grants, read with a second request exactly like the
+# CLI Proxy API management panel does. With a panel configured, this, the
+# header sets below and the Codex ones are replaced by the values read from
+# the panel itself (see panel_profile), so a panel update carries over; these
+# are the fallback.
+CLAUDE_GRANTS_URL = CLAUDE_USAGE_URL + "?cedar_ember=1&skip_spend=1"
+# Same headers the management panel sends on both requests. The grants are
+# only reported to Claude Code; any other User-Agent gets ineligible_reason
+# "surface".
+CLAUDE_HEADERS = {
+    "User-Agent": "claude-cli/2.1.280 (external, cli)",
+    "Content-Type": "application/json",
+    "anthropic-beta": "oauth-2025-04-20",
+}
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+# Reset credits with their expiry dates, read with a second GET like the panel
+# does. The panel also has a .../consume endpoint that spends one; this widget
+# never calls it.
+CODEX_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+# Headers the management panel sends on its Codex requests, the credits one
+# adding CODEX_CREDIT_HEADERS. Replaced by the panel's own values like the
+# Claude ones above.
+CODEX_HEADERS = {
+    "Content-Type": "application/json",
+    "User-Agent": "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)",
+}
+CODEX_CREDIT_HEADERS = {"Accept": "application/json", "OpenAI-Beta": "codex-1", "Originator": "Codex Desktop"}
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 # Public OAuth client id of the Codex CLI (the same value the CLI sends).
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -75,6 +117,201 @@ def window(key, used, resets_at, model=None):
     return {"key": key, "model": model, "usedPercent": max(0.0, min(100.0, float(used))), "resetsAt": resets_at}
 
 
+def claude_windows(data):
+    windows = []
+    for key, model in (("five_hour", None), ("seven_day", None),
+                       ("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet"),
+                       ("seven_day_oauth_apps", "OAuth apps"), ("seven_day_cowork", "Cowork")):
+        w = data.get(key)
+        if isinstance(w, dict) and w.get("utilization") is not None:
+            windows.append(window("weekly_scoped" if model else "session" if key == "five_hour" else "weekly",
+                                  w["utilization"], w.get("resets_at"), model))
+    for lim in data.get("limits") or []:
+        if lim.get("kind") == "weekly_scoped":
+            model = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+            if model and lim.get("percent") is not None:
+                windows.append(window("weekly_scoped", lim["percent"], lim.get("resets_at"), model))
+    return windows
+
+
+def codex_windows(data):
+    windows = []
+    for label, rl in [(None, data.get("rate_limit") or {})] + [
+        (r.get("limit_name") or r.get("metered_feature") or "Other", r.get("rate_limit") or {})
+        for r in data.get("additional_rate_limits") or []
+    ]:
+        for slot in ("primary_window", "secondary_window"):
+            w = rl.get(slot)
+            if not w or w.get("used_percent") is None:
+                continue
+            seconds = w.get("limit_window_seconds") or 0
+            key = "session" if 0 < seconds <= 6 * 3600 else "monthly" if seconds > 8 * 86400 else "weekly"
+            reset = w.get("reset_at")
+            if reset is None and w.get("reset_after_seconds") is not None:
+                reset = time.time() + w["reset_after_seconds"]
+            windows.append(window(key, w["used_percent"], iso_from_epoch(reset) if reset else None, label))
+    windows.sort(key=lambda w: w["key"] != "session")
+    return windows
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_utc(value):
+    """Parse an ISO timestamp, reading one without an offset as UTC."""
+    t = datetime.fromisoformat(value)
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def codex_reset_credits(data, credits=None):
+    """Reset count and earliest expiry, preferring the credits endpoint.
+
+    Same order as the panel: the credits endpoint's available_count, then the
+    number of available credits it lists, then the count in the usage response.
+    available_count is what the account holds; applicable_available_count is
+    how many would clear something right now, so it is 0 on an unused account.
+    """
+    credits = credits if isinstance(credits, dict) else {}
+    listed, end = [], None
+    for c in credits.get("credits") if isinstance(credits.get("credits"), list) else []:
+        if not isinstance(c, dict) or c.get("reset_type") != "codex_rate_limits" or c.get("status") != "available":
+            continue
+        try:
+            expires = parse_utc(c["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if expires.timestamp() < time.time():
+            continue
+        listed.append(c)
+        if end is None or expires < end:
+            end = expires
+    usage = data.get("rate_limit_reset_credits")
+    for count in (credits.get("available_count"), len(listed) or None,
+                  usage.get("available_count") if isinstance(usage, dict) else None):
+        if is_count(count):
+            break
+    else:
+        count = None
+    # 0 is kept here so codex_credits_or_usage can tell it from no answer.
+    return {"resetCredits": count, "resetCreditsEndAt": end.isoformat() if end and count else None}
+
+
+# Entries this old are dropped on write; long enough that an account whose
+# read keeps failing still has its last good result.
+CREDITS_KEEP = 7 * 86400
+# Credit reads lock one of this many files, picked by key, so different
+# accounts read in parallel while one account is never read twice at once.
+CREDITS_LOCK_SLOTS = 16
+
+
+class credits_lock:
+    """flock on a lock file in CACHE_DIR, across threads and widget instances."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        # O_NOFOLLOW keeps a stray symlink from creating a file elsewhere; the
+        # cache dir itself is still trusted (write_json_atomic follows links).
+        self.f = os.fdopen(os.open(os.path.join(CACHE_DIR, self.name),
+                                   os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def load_credits_cache():
+    try:
+        with open(CREDITS_FILE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    return cache if isinstance(cache, dict) else {}
+
+
+def codex_credits_or_usage(credits, data):
+    """The credits endpoint's answer, else the count in the usage response."""
+    result = credits if credits and credits["resetCredits"] is not None else codex_reset_credits(data)
+    return result if result["resetCredits"] else {"resetCredits": None, "resetCreditsEndAt": None}
+
+
+def cached_credits(key, read):
+    """See locked_credits; an unusable cache dir only drops the credits."""
+    try:
+        return locked_credits(key, read)
+    except OSError:
+        # No lock means no hourly limit, so skip the read rather than risk a 429.
+        return None
+
+
+def locked_credits(key, read):
+    """read() at most once per CREDITS_MAX_AGE for key; None when unknown.
+
+    read returns {resetCredits, resetCreditsEndAt}. A failed read is remembered
+    for the same hour, so a 429 is not retried on every poll, and the last
+    good result stays in use meanwhile.
+    """
+    def valid(r):
+        return r if isinstance(r, dict) and (r.get("resetCredits") is None or is_count(r.get("resetCredits"))) \
+            and isinstance(r.get("resetCreditsEndAt"), (str, type(None))) else None
+
+    # Held across the read too, so a second instance waits and then finds the
+    # fresh entry instead of sending the same request.
+    slot = int(hashlib.sha256(key.encode()).hexdigest(), 16) % CREDITS_LOCK_SLOTS
+    with credits_lock("reset-credits-%d.lock" % slot):
+        cache = load_credits_cache()
+        entry = cache.get(key) if isinstance(cache.get(key), dict) else {}
+        last = valid(entry.get("result"))
+        checked = entry.get("checkedAt")
+        if isinstance(checked, (int, float)) and not isinstance(checked, bool) \
+                and 0 <= time.time() - checked < CREDITS_MAX_AGE:
+            return expire_reset_credits(last) if last else None
+        try:
+            result = valid(read())
+        except urllib.error.HTTPError as e:
+            e.close()
+            result = None
+        except Exception:  # the result is discarded, so nothing can leak from it
+            result = None
+        # Other slots write the same file, so load and write under one lock.
+        try:
+            with credits_lock("reset-credits.lock"):
+                # Old keys (rotated tokens, removed accounts) would otherwise pile up.
+                cache = {k: v for k, v in load_credits_cache().items() if isinstance(v, dict)
+                         and isinstance(v.get("checkedAt"), (int, float)) and time.time() - v["checkedAt"] < CREDITS_KEEP}
+                cache[key] = {"checkedAt": time.time(), "result": result or last}
+                write_json_atomic(CREDITS_FILE, cache)
+        except OSError:
+            pass  # the read still counts for this run
+    result = result or last
+    return expire_reset_credits(result) if result else None
+
+
+def claude_reset_credits(data):
+    grants = data.get("cedar_ember")
+    grants = grants.get("grants") if isinstance(grants, dict) else None
+    count, end = 0, None
+    for g in grants if isinstance(grants, list) else []:
+        if not isinstance(g, dict) or g.get("paused") or not is_count(g.get("resets_left")) or not g["resets_left"]:
+            continue
+        try:
+            starts = parse_utc(g["starts_at"]) if g.get("starts_at") else None
+            ends = parse_utc(g["ends_at"]) if g.get("ends_at") else None
+        except (TypeError, ValueError):
+            continue
+        if (starts and starts.timestamp() > time.time()) or (ends and ends.timestamp() < time.time()):
+            continue
+        count += g["resets_left"]
+        if ends and (end is None or ends < end):
+            end = ends
+    if not count:
+        return {"resetCredits": None, "resetCreditsEndAt": None}
+    return {"resetCredits": count, "resetCreditsEndAt": end.isoformat() if end else None}
+
+
 # Claude
 
 
@@ -90,35 +327,23 @@ def fetch_claude():
     if oauth.get("expiresAt", 0) / 1000 < time.time():
         raise FetchError("claude_expired")
 
+    headers = dict(CLAUDE_HEADERS, Authorization="Bearer " + oauth["accessToken"])
     try:
-        data = http_json(CLAUDE_USAGE_URL, {
-            "Authorization": "Bearer " + oauth["accessToken"],
-            "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": "agents-usage-plasmoid",
-            "Accept": "application/json",
-        })
+        data = http_json(CLAUDE_USAGE_URL, dict(headers, Accept="application/json"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise FetchError("claude_invalid")
         raise FetchError("http", str(e.code))
+    # Grants are optional: a failed read must not hide the usage numbers.
+    # Keyed by the token, so another login never shows this one's credits.
+    account = hashlib.sha256(oauth["accessToken"].encode()).hexdigest()
+    credits = cached_credits("claude:" + account, lambda: claude_reset_credits(http_json(CLAUDE_GRANTS_URL, headers)))
 
-    windows = []
-    for key in ("five_hour", "seven_day"):
-        w = data.get(key)
-        if w and w.get("utilization") is not None:
-            windows.append(window("session" if key == "five_hour" else "weekly", w["utilization"], w.get("resets_at")))
-
-    # Per-model weekly caps (e.g. a separate Fable or Opus budget) only appear
-    # in the newer "limits" list.
-    for lim in data.get("limits") or []:
-        if lim.get("kind") != "weekly_scoped":
-            continue
-        model = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
-        if model and lim.get("percent") is not None:
-            windows.append(window("weekly_scoped", lim["percent"], lim.get("resets_at"), model))
+    windows = claude_windows(data)
 
     plan = oauth.get("subscriptionType")
-    return {"plan": plan.capitalize() if plan else None, "windows": windows}
+    return {"plan": plan.capitalize() if plan else None, "windows": windows,
+            **(credits or claude_reset_credits({}))}
 
 
 # Codex
@@ -211,15 +436,14 @@ def fetch_codex():
             auth = refresh_codex(auth)
     tokens = auth["tokens"]
 
-    def call(tok):
-        headers = {
-            "Authorization": "Bearer " + tok["access_token"],
-            "User-Agent": "agents-usage-plasmoid",
-            "Accept": "application/json",
-        }
+    def headers_for(tok):
+        headers = dict(CODEX_HEADERS, Authorization="Bearer " + tok["access_token"])
         if tok.get("account_id"):
-            headers["ChatGPT-Account-Id"] = tok["account_id"]
-        return http_json(CODEX_USAGE_URL, headers)
+            headers["Chatgpt-Account-Id"] = tok["account_id"]
+        return headers
+
+    def call(tok):
+        return http_json(CODEX_USAGE_URL, headers_for(tok))
 
     try:
         data = call(tokens)
@@ -239,34 +463,313 @@ def fetch_codex():
         except urllib.error.HTTPError as e2:
             raise FetchError("http", str(e2.code))
 
-    windows = []
-    rl = data.get("rate_limit") or {}
-    for slot in ("primary_window", "secondary_window"):
-        w = rl.get(slot)
-        if not w or w.get("used_percent") is None:
-            continue
-        seconds = w.get("limit_window_seconds") or 0
-        # Classify by window length rather than slot, which has moved before.
-        if seconds and seconds <= 6 * 3600:
-            key = "session"
-        else:
-            key = "weekly"
-        reset = w.get("reset_at")
-        if reset is None and w.get("reset_after_seconds") is not None:
-            reset = time.time() + w["reset_after_seconds"]
-        windows.append(window(key, w["used_percent"], iso_from_epoch(reset) if reset else None))
-    windows.sort(key=lambda w: w["key"] != "session")
+    # Credits are optional: a failed read must not hide the usage numbers.
+    account = tokens.get("account_id") or hashlib.sha256(tokens["access_token"].encode()).hexdigest()
+    credits = cached_credits("codex:" + str(account), lambda: codex_reset_credits(
+        {}, http_json(CODEX_CREDITS_URL, dict(headers_for(tokens), **CODEX_CREDIT_HEADERS))))
+
+    windows = codex_windows(data)
 
     # The API only lists a window once it has started, so an idle 5-hour
     # window is simply absent rather than reported as 0%.
     plan = data.get("plan_type") or (jwt_claims(tokens.get("id_token", "")).get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type")
-    return {"plan": CODEX_PLAN_NAMES.get(plan, plan.capitalize()) if plan else None, "windows": windows}
+    return {"plan": CODEX_PLAN_NAMES.get(plan, plan.capitalize()) if plan else None, "windows": windows,
+            **codex_credits_or_usage(credits, data)}
 
 
 # Main
 
 
 PROVIDERS = (("claude", "Claude", fetch_claude), ("codex", "Codex", fetch_codex))
+
+
+def proxy_base(url):
+    try:
+        parts = urlsplit(url.strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+            raise ValueError()
+        parts.port
+    except ValueError:
+        raise FetchError("proxy_bad_url")
+    path = parts.path.rstrip("/")
+    for suffix in ("/management.html", "/v8/management", "/v0/management"):
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
+            break
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+def proxy_key(path):
+    try:
+        with open(os.path.expanduser(path)) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise FetchError("proxy_key_permissions")
+            key = f.read(8192).strip()
+    except OSError:
+        raise FetchError("proxy_no_key")
+    if not key or "\n" in key or "\r" in key:
+        raise FetchError("proxy_no_key")
+    return key
+
+
+def proxy_request(base, key, path, body=None):
+    try:
+        return http_json(base + path, {"Authorization": "Bearer " + key,
+                                      "Accept": "application/json"}, body)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise FetchError("proxy_invalid_key" if e.code in (401, 403) else "http", str(e.code))
+
+
+def proxy_account_id(account):
+    for source in (account, account.get("metadata") or {}, account.get("attributes") or {}):
+        if not isinstance(source, dict):
+            continue
+        token = source.get("id_token") or {}
+        if isinstance(token, str):
+            token = jwt_claims(token).get("https://api.openai.com/auth") or {}
+        if not isinstance(token, dict):
+            token = {}
+        for key in ("account_id", "chatgpt_account_id"):
+            value = source.get(key) or token.get(key)
+            if value:
+                return str(value)
+    return None
+
+
+def fetch_proxy_account(base, key, account, pid):
+    kind = (account.get("provider") or account.get("type") or "").lower()
+    index = account.get("auth_index", account.get("authIndex"))
+    if index is None or str(index) == "":
+        raise FetchError("proxy_no_index")
+    def call(url, headers):
+        response = proxy_request(base, key, "/requests/api-call" if base.endswith("/v8/management") else "/api-call", {
+            "authIndex": str(index), "method": "GET", "url": url, "header": headers,
+        })
+        status = int(response.get("status_code") or 0)
+        if not 200 <= status < 300:
+            raise FetchError("http", str(status))
+        data = response.get("body")
+        if isinstance(data, str):
+            data = json.loads(data)
+        if not isinstance(data, dict):
+            raise FetchError("proxy_bad_response")
+        return data
+
+    if kind == "claude":
+        headers = dict(CLAUDE_HEADERS, Authorization="Bearer $TOKEN$")
+        data = call(CLAUDE_USAGE_URL, dict(headers, Accept="application/json"))
+        # Grants are optional: a failed read must not hide the usage numbers.
+        credits = cached_credits(pid, lambda: claude_reset_credits(call(CLAUDE_GRANTS_URL, headers))) \
+            or claude_reset_credits({})
+        windows = claude_windows(data)
+    else:
+        headers = dict(CODEX_HEADERS, Authorization="Bearer $TOKEN$")
+        account_id = proxy_account_id(account)
+        if account_id:
+            headers["Chatgpt-Account-Id"] = account_id
+        data = call(CODEX_USAGE_URL, headers)
+        credits = codex_credits_or_usage(cached_credits(pid, lambda: codex_reset_credits(
+            {}, call(CODEX_CREDITS_URL, dict(headers, **CODEX_CREDIT_HEADERS)))), data)
+        windows = codex_windows(data)
+    plan = data.get("plan_type") or account.get("plan_type")
+    return {"plan": CODEX_PLAN_NAMES.get(plan, str(plan).capitalize()) if plan else None,
+            "windows": windows, **credits}
+
+
+def proxy_entries(url, key_path):
+    origin = proxy_base(url)
+    key = proxy_key(key_path)
+    # Separate servers and management identities must never share cached quotas.
+    scope = hashlib.sha256((origin + "\0" + key).encode()).hexdigest()
+    base = origin + "/v8/management"
+    try:
+        data = proxy_request(base, key, "/credentials")
+    except FetchError as e:
+        if e.code != "http" or e.detail != "404":
+            raise
+        base = origin + "/v0/management"
+        data = proxy_request(base, key, "/auth-files")
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        raise FetchError("proxy_bad_response")
+    entries = []
+    for account in data["files"]:
+        kind = str(account.get("provider") or account.get("type") or "").lower()
+        if kind not in ("claude", "codex") or account.get("disabled"):
+            continue
+        identity = str(account.get("auth_index", account.get("authIndex")) or account.get("name") or "")
+        # A replacement credential in the same slot must not inherit old quotas.
+        account_identity = json.dumps([identity, account.get("name"), account.get("email"),
+                                       proxy_account_id(account)], ensure_ascii=False)
+        pid = "proxy:" + scope + ":" + kind + ":" + hashlib.sha256(account_identity.encode()).hexdigest()
+        name = ("Claude" if kind == "claude" else "Codex") + " · •••• (CLI Proxy API)"
+        metadata = {"accountLabel": str(account.get("email") or account.get("name") or identity),
+                    "accountProvider": "Claude" if kind == "claude" else "Codex"}
+        entries.append((pid, name, lambda a=account, p=pid: fetch_proxy_account(base, key, a, p), metadata))
+    if not entries:
+        raise FetchError("proxy_no_accounts")
+    return scope, entries
+
+
+PANEL_QUOTE = "[\"'`]"
+
+
+def panel_key(name, value):
+    """Regex for `name: "value"` in the minified bundle, any quote style."""
+    return re.compile(PANEL_QUOTE + "?" + name + PANEL_QUOTE + r"?\s*:\s*" + PANEL_QUOTE + "(" + value + ")" + PANEL_QUOTE)
+
+
+# Value patterns double as validation for what is read back from the cache;
+# none of them admits CR, LF or anything that could leave api.anthropic.com.
+PANEL_VALUES = {
+    "claudeAgent": r"claude-cli/[0-9.]{1,20} \([a-z, -]{1,40}\)",
+    "anthropicBeta": r"oauth-[0-9-]{1,20}",
+    # Only these two parameters, each once; the order may change. Anything
+    # else (a dropped or repeated skip_spend) counts as a changed panel.
+    "grantsPath": r"/api/oauth/usage\?(?:cedar_ember=1&skip_spend=1|skip_spend=1&cedar_ember=1)",
+    "codexAgent": r"codex-tui/[A-Za-z0-9 .;()/_,-]{1,120}",
+    "openaiBeta": r"codex-[0-9a-z]{1,10}",
+    "originator": r"[A-Za-z][A-Za-z ]{0,39}",
+}
+PANEL_ANTHROPIC_BETA = panel_key("anthropic-beta", PANEL_VALUES["anthropicBeta"])
+PANEL_CLAUDE_AGENT = panel_key("User-Agent", PANEL_VALUES["claudeAgent"])
+PANEL_CODEX_AGENT = panel_key("User-Agent", PANEL_VALUES["codexAgent"])
+PANEL_TYPE = panel_key("Content-Type", "application/json")
+PANEL_OPENAI_BETA = panel_key("OpenAI-Beta", PANEL_VALUES["openaiBeta"])
+PANEL_ORIGINATOR = panel_key("Originator", PANEL_VALUES["originator"])
+PANEL_GRANTS = re.compile(PANEL_QUOTE + "(" + PANEL_VALUES["grantsPath"] + ")" + PANEL_QUOTE)
+# Endpoints the widget calls itself; if the panel stops using one of them the
+# requests no longer match the panel and the change is flagged.
+PANEL_URLS = (CLAUDE_USAGE_URL, CODEX_USAGE_URL, CODEX_CREDITS_URL)
+PANEL_MAX_AGE = 24 * 3600
+# A page that was read but did not match is retried sooner than a good one.
+PANEL_RETRY = 3600
+PANEL_MAX_BYTES = 32 << 20
+# Bounds every search around a match, so a hostile page cannot make parsing slow.
+PANEL_WINDOW = 512
+PANEL_MAX_MATCHES = 20
+
+
+def panel_object(text, match):
+    """The object literal around a match, looked for only within PANEL_WINDOW."""
+    start = text.rfind("{", max(0, match.start() - PANEL_WINDOW), match.start())
+    end = text.find("}", match.end(), match.end() + PANEL_WINDOW)
+    return text[start:end + 1] if start >= 0 and end >= 0 else ""
+
+
+def panel_values(text, anchor, inner):
+    """Values from the object literals that hold anchor, as a set of tuples."""
+    found = set()
+    for i, match in enumerate(anchor.finditer(text)):
+        if i >= PANEL_MAX_MATCHES:
+            return set()
+        obj = panel_object(text, match)
+        values = [r.search(obj) for r in inner]
+        if all(values):
+            found.add((match[1],) + tuple(v[1] for v in values))
+    return found
+
+
+def unique(values):
+    values = set(values)
+    return values.pop() if len(values) == 1 else None
+
+
+def parse_panel(text):
+    """Read the request settings out of the management panel bundle.
+
+    Headers come from the object literal that carries them (anthropic-beta for
+    Claude, the codex-tui User-Agent for Codex), so other claude-cli strings in
+    the bundle do not match. Returns None unless every value is found exactly
+    once and every endpoint the widget calls is still in the bundle.
+    """
+    if not all(("`%s`" % url) in text or ('"%s"' % url) in text for url in PANEL_URLS):
+        return None
+    claude = unique(panel_values(text, PANEL_ANTHROPIC_BETA, (PANEL_CLAUDE_AGENT, PANEL_TYPE)))
+    codex = unique(panel_values(text, PANEL_CODEX_AGENT, (PANEL_TYPE,)))
+    grants = unique(m[1] for m in PANEL_GRANTS.finditer(text))
+    openai_beta = unique(m[1] for m in PANEL_OPENAI_BETA.finditer(text))
+    originator = unique(m[1] for m in PANEL_ORIGINATOR.finditer(text))
+    if not (claude and codex and grants and openai_beta and originator):
+        return None
+    return valid_profile({
+        "claudeGrantsUrl": CLAUDE_API + grants,
+        "claudeHeaders": {"User-Agent": claude[1], "Content-Type": claude[2], "anthropic-beta": claude[0]},
+        "codexHeaders": {"Content-Type": codex[1], "User-Agent": codex[0]},
+        "codexCreditHeaders": {"Accept": "application/json", "OpenAI-Beta": openai_beta, "Originator": originator},
+    })
+
+
+def valid_profile(p):
+    """p if every value matches what parse_panel can produce, else None."""
+    def ok(value, pattern):
+        return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+    try:
+        return p if (
+            ok(p["claudeGrantsUrl"][len(CLAUDE_API):], PANEL_VALUES["grantsPath"])
+            and p["claudeGrantsUrl"].startswith(CLAUDE_API + "/")
+            and p["claudeHeaders"] == {"User-Agent": p["claudeHeaders"]["User-Agent"], "Content-Type": "application/json",
+                                       "anthropic-beta": p["claudeHeaders"]["anthropic-beta"]}
+            and ok(p["claudeHeaders"]["User-Agent"], PANEL_VALUES["claudeAgent"])
+            and ok(p["claudeHeaders"]["anthropic-beta"], PANEL_VALUES["anthropicBeta"])
+            and p["codexHeaders"] == {"Content-Type": "application/json", "User-Agent": p["codexHeaders"]["User-Agent"]}
+            and ok(p["codexHeaders"]["User-Agent"], PANEL_VALUES["codexAgent"])
+            and p["codexCreditHeaders"] == {"Accept": "application/json", "OpenAI-Beta": p["codexCreditHeaders"]["OpenAI-Beta"],
+                                            "Originator": p["codexCreditHeaders"]["Originator"]}
+            and ok(p["codexCreditHeaders"]["OpenAI-Beta"], PANEL_VALUES["openaiBeta"])
+            and ok(p["codexCreditHeaders"]["Originator"], PANEL_VALUES["originator"])
+        ) else None
+    except (KeyError, TypeError, AttributeError, IndexError):
+        return None
+
+
+def panel_profile(origin):
+    """Request settings from the panel at origin, as (profile, changed).
+
+    The bundle is downloaded at most once a day. changed means the page was
+    read in full but the values could not be found, so the panel has moved on
+    and the last good (or built-in) values are being used.
+    """
+    try:
+        with open(PANEL_PROFILE_FILE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    cache = cache if isinstance(cache, dict) else {}
+    entry = cache.get(origin) if isinstance(cache.get(origin), dict) else {}
+    last = valid_profile(entry.get("profile"))
+    changed = entry.get("changed") is True
+    checked = entry.get("checkedAt")
+    checked = checked if isinstance(checked, (int, float)) and not isinstance(checked, bool) and checked <= time.time() else 0
+    if time.time() - checked < (PANEL_RETRY if changed else PANEL_MAX_AGE):
+        return last, changed
+    try:
+        req = urllib.request.Request(origin + "/management.html", headers={"User-Agent": "agents-usage-plasmoid"})
+        with OPENER.open(req, timeout=TIMEOUT) as resp:
+            body = resp.read(PANEL_MAX_BYTES + 1)
+            length = resp.headers.get("Content-Length")
+    except urllib.error.HTTPError as e:
+        e.close()
+        body = None  # e.g. 404 with the control panel disabled
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+        body = None
+    if body is None or (length and length.isdigit() and int(length) != len(body) and len(body) <= PANEL_MAX_BYTES):
+        # An unreachable or cut short page says nothing about the panel's
+        # format: keep the flag as it was and try again after PANEL_RETRY.
+        wait = PANEL_RETRY if changed else PANEL_MAX_AGE  # the threshold the next run will use
+        cache[origin] = {"checkedAt": time.time() - wait + PANEL_RETRY, "profile": last, "changed": changed}
+        profile = None
+    else:
+        profile = parse_panel(body.decode("utf-8", "replace")) if len(body) <= PANEL_MAX_BYTES else None
+        changed = profile is None
+        cache[origin] = {"checkedAt": time.time(), "profile": profile or last, "changed": changed}
+    try:
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        write_json_atomic(PANEL_PROFILE_FILE, cache)
+    except OSError:
+        pass
+    return profile or last, changed
 
 
 def expire_window(w):
@@ -278,6 +781,19 @@ def expire_window(w):
     return dict(w, usedPercent=0.0, resetsAt=None) if passed else w
 
 
+def expire_reset_credits(result):
+    """Cached reset grants past their end date can no longer be spent.
+
+    Only the earliest end date is cached, so later grants are dropped with it
+    until the next successful fetch reports them again.
+    """
+    try:
+        passed = result.get("resetCreditsEndAt") and datetime.fromisoformat(result["resetCreditsEndAt"]).timestamp() < time.time()
+    except (TypeError, ValueError):
+        passed = False
+    return dict(result, resetCredits=None, resetCreditsEndAt=None) if passed else result
+
+
 def load_cache():
     try:
         with open(CACHE_FILE) as f:
@@ -287,7 +803,7 @@ def load_cache():
 
 
 def run(entry):
-    pid, name, fn = entry
+    pid, name, fn = entry[:3]
     try:
         return pid, name, fn(), None
     except FetchError as e:
@@ -303,9 +819,40 @@ def run(entry):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-claude", action="store_true")
+    parser.add_argument("--no-codex", action="store_true")
+    parser.add_argument("--proxy-url")
+    parser.add_argument("--proxy-key-file", default="")
+    args = parser.parse_args()
     cache = load_cache()
-    with ThreadPoolExecutor(len(PROVIDERS)) as pool:
-        results = list(pool.map(run, PROVIDERS))
+    panel_changed = False
+    entries = [e for e in PROVIDERS if not getattr(args, "no_" + e[0])]
+    proxy_error = None
+    if args.proxy_url is not None:
+        try:
+            _, remote = proxy_entries(args.proxy_url, args.proxy_key_file)
+            entries.extend(remote)
+        except FetchError as e:
+            proxy_error = (e.code, e.detail)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            proxy_error = ("network", "CLI Proxy API")
+        except Exception:
+            proxy_error = ("proxy_bad_response", None)
+    if args.proxy_url is not None and not proxy_error:
+        # Only once the key has been accepted, so a bad config makes no extra
+        # request, and never fatal: the built-in values are the fallback.
+        try:
+            profile, panel_changed = panel_profile(proxy_base(args.proxy_url))
+        except Exception:
+            profile = None
+        if profile:
+            global CLAUDE_GRANTS_URL, CLAUDE_HEADERS, CODEX_HEADERS, CODEX_CREDIT_HEADERS
+            CLAUDE_GRANTS_URL, CLAUDE_HEADERS = profile["claudeGrantsUrl"], profile["claudeHeaders"]
+            CODEX_HEADERS, CODEX_CREDIT_HEADERS = profile["codexHeaders"], profile["codexCreditHeaders"]
+    with ThreadPoolExecutor(max(1, min(8, len(entries)))) as pool:
+        results = list(pool.map(run, entries))
+    account_metadata = {e[0]: e[3] for e in entries if len(e) > 3}
 
     providers = []
     for pid, name, result, error in results:
@@ -313,10 +860,18 @@ def main():
             cache[pid] = result
             providers.append({"id": pid, "name": name, "ok": True, "stale": False, "errorCode": None, "errorDetail": None, **result})
         elif pid in cache:
-            cached = dict(cache[pid], windows=[expire_window(w) for w in cache[pid].get("windows", [])])
+            cached = dict(expire_reset_credits(cache[pid]), windows=[expire_window(w) for w in cache[pid].get("windows", [])])
             providers.append({"id": pid, "name": name, "ok": False, "stale": True, "errorCode": error[0], "errorDetail": error[1], **cached})
         else:
             providers.append({"id": pid, "name": name, "ok": False, "stale": False, "errorCode": error[0], "errorDetail": error[1], "plan": None, "windows": []})
+        # Identity comes from discovery even when the first quota request fails.
+        providers[-1].update(account_metadata.get(pid, {}))
+        if panel_changed:
+            providers[-1]["panelChanged"] = True
+
+    if proxy_error:
+        providers.append({"id": "proxy", "name": "CLI Proxy API", "ok": False, "stale": False,
+                          "errorCode": proxy_error[0], "errorDetail": proxy_error[1], "plan": None, "windows": []})
 
     try:
         os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)

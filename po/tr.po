@@ -252,3 +252,88 @@ msgstr "Bu tokenların kullandıkça öde API'de tutacağı tutar, cache okuma v
 
 msgid "Not included: %1 tokens from models with no known price"
 msgstr "Dahil değil: fiyatı bilinmeyen modellerden %1 token"
+
+msgid "Quota sources"
+msgstr "Kota kaynakları"
+
+msgid "Local logins"
+msgstr "Yerel girişler"
+
+msgid "Claude Code"
+msgstr "Claude Code"
+
+msgid "Codex CLI"
+msgstr "Codex CLI"
+
+msgid "Remote quotas"
+msgstr "Sunucu kotaları"
+
+msgid "CLI Proxy API"
+msgstr "CLI Proxy API"
+
+msgid "Panel address"
+msgstr "Panel adresi"
+
+msgid "Management key file"
+msgstr "Yönetim anahtarı dosyası"
+
+msgid "Enter the panel's management key in a text file readable only by you (chmod 600). Use the management key, not a model API key. The widget stores only the file path."
+msgstr "Panelin yönetim anahtarını yalnızca senin okuyabildiğin bir metin dosyasına kaydet (chmod 600). Model API anahtarı yerine yönetim anahtarını kullan. Widget yalnızca dosya yolunu saklar."
+
+msgid "Shows enabled Codex and Claude accounts on the server, including quota reset times. HTTP sends the management key without encryption; use it only on a trusted network or choose HTTPS. Token statistics still come from local logs."
+msgstr "Sunucuda etkin Codex ve Claude hesaplarını kota sıfırlanma zamanlarıyla gösterir. HTTP yönetim anahtarını şifrelemeden gönderir; yalnızca güvenilir ağda kullan veya HTTPS seç. Token istatistikleri yerel kayıtlardan alınmaya devam eder."
+
+msgid "5 hours · %1"
+msgstr "5 saat · %1"
+
+msgid "Monthly · %1"
+msgstr "Aylık · %1"
+
+msgid "Enter a valid HTTP or HTTPS panel address in settings"
+msgstr "Ayarlara geçerli bir HTTP veya HTTPS panel adresi gir"
+
+msgid "Management key file is missing, empty or unreadable"
+msgstr "Yönetim anahtarı dosyası bulunamadı, boş veya okunamıyor"
+
+msgid "Management key file must belong to you and be readable only by you (chmod 600)"
+msgstr "Yönetim anahtarı dosyası sana ait olmalı ve yalnızca sen okuyabilmelisin (chmod 600)"
+
+msgid "Management key was rejected or remote management is disabled"
+msgstr "Yönetim anahtarı reddedildi veya uzaktan yönetim kapalı"
+
+msgid "Server account is missing its auth index"
+msgstr "Sunucudaki hesabın kimlik indeksi eksik"
+
+msgid "No enabled Codex or Claude accounts found on the server"
+msgstr "Sunucuda etkin Codex veya Claude hesabı bulunamadı"
+
+msgid "The server returned an unsupported quota response"
+msgstr "Sunucu desteklenmeyen bir kota yanıtı döndürdü"
+
+msgid "No quota source enabled"
+msgstr "Etkin kota kaynağı yok"
+
+msgid "Choose quota sources in the widget settings"
+msgstr "Widget ayarlarından kota kaynaklarını seç"
+
+msgid "Hide account"
+msgstr "Hesabı gizle"
+
+msgid "Reveal account"
+msgstr "Hesabı göster"
+
+msgid "%1 limit reset left"
+msgid_plural "%1 limit resets left"
+msgstr[0] "%1 limit sıfırlama hakkı kaldı"
+msgstr[1] "%1 limit sıfırlama hakkı kaldı"
+
+msgctxt "reset count, expiry date"
+msgid "%1 · expires %2"
+msgstr "%1 · son tarih %2"
+
+msgctxt "request settings could not be read from the panel"
+msgid "panel changed"
+msgstr "panel değişti"
+
+msgid "Could not read the Claude request settings from the CLI Proxy API panel, so the last known ones are used. The widget needs an update."
+msgstr "CLI Proxy API panelinden Claude istek ayarları okunamadı, bilinen son ayarlar kullanılıyor. Widget'ın güncellenmesi gerekiyor."

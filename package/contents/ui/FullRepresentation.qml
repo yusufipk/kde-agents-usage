@@ -99,6 +99,7 @@ PlasmaExtras.Representation {
                 loading: root.loading
                 lastError: root.lastError
                 active: root.expanded
+                hasSources: root.hasSources
                 onRefreshRequested: root.refresh()
             }
 

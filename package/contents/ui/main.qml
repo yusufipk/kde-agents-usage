@@ -10,6 +10,7 @@ PlasmoidItem {
     property var usage: null
     property bool loading: false
     property string lastError: ""
+    property bool ready: false
 
     // Smallest remaining percentage across every window of every provider,
     // or -1 when nothing is known yet. Drives the tray icon.
@@ -37,8 +38,36 @@ PlasmoidItem {
         // The token scan reads large log files, so it runs at idle priority.
         return (niced ? "nice -n 10 ionice -c 3 " : "") + "python3 -I '" + path.replace(/'/g, "'\\''") + "'";
     }
-    readonly property string command: scriptCommand("fetch_usage.py", false)
+    function shellQuote(value) {
+        return "'" + String(value).replace(/'/g, "'\\''") + "'";
+    }
+
+    readonly property string command: {
+        let cmd = scriptCommand("fetch_usage.py", false);
+        if (!Plasmoid.configuration.claudeEnabled)
+            cmd += " --no-claude";
+        if (!Plasmoid.configuration.codexEnabled)
+            cmd += " --no-codex";
+        if (Plasmoid.configuration.proxyEnabled)
+            cmd += " --proxy-url " + shellQuote(Plasmoid.configuration.proxyUrl)
+                + " --proxy-key-file " + shellQuote(Plasmoid.configuration.proxyKeyFile);
+        return cmd;
+    }
+    readonly property bool hasSources: Plasmoid.configuration.claudeEnabled
+        || Plasmoid.configuration.codexEnabled || Plasmoid.configuration.proxyEnabled
     readonly property string tokensCommand: scriptCommand("token_stats.py", true)
+
+    onCommandChanged: {
+        usage = null;
+        lastError = "";
+        if (ready)
+            refresh();
+    }
+
+    Component.onCompleted: {
+        ready = true;
+        refresh();
+    }
 
     function refreshTokens() {
         if (tokensLoading)
@@ -77,6 +106,11 @@ PlasmoidItem {
         onNewData: (source, data) => {
             disconnectSource(source);
             root.loading = false;
+            // A settings change can arrive while the previous fetch is running.
+            if (source !== root.command) {
+                root.refresh();
+                return;
+            }
             try {
                 root.usage = JSON.parse(data["stdout"]);
                 root.lastError = "";
@@ -111,8 +145,12 @@ PlasmoidItem {
         if (!usage || !usage.providers)
             return loading ? i18n("Loading…") : lastError;
         return usage.providers.map(p => {
-            const parts = (p.windows || []).filter(w => w.key === "session" || w.key === "weekly")
-                .map(w => i18nc("tooltip, e.g. 5 hours: 76% left", "%1: %2% left", w.key === "session" ? i18n("5 hours") : i18n("Weekly"), Math.round(100 - w.usedPercent)));
+            const parts = (p.windows || []).map(w => {
+                let label = w.key === "session" ? i18n("5 hours") : w.key === "monthly" ? i18n("Monthly") : i18n("Weekly");
+                if (w.model)
+                    label += " · " + w.model;
+                return i18nc("tooltip, e.g. 5 hours: 76% left", "%1: %2% left", label, Math.round(100 - w.usedPercent));
+            });
             return p.name + ": " + (parts.length ? parts.join(", ") : (p.errorCode ? i18n("unavailable") : i18n("no data")));
         }).join("\n");
     }

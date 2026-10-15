@@ -266,3 +266,88 @@ msgstr ""
 
 msgid "Not included: %1 tokens from models with no known price"
 msgstr ""
+
+msgid "Quota sources"
+msgstr ""
+
+msgid "Local logins"
+msgstr ""
+
+msgid "Claude Code"
+msgstr ""
+
+msgid "Codex CLI"
+msgstr ""
+
+msgid "Remote quotas"
+msgstr ""
+
+msgid "CLI Proxy API"
+msgstr ""
+
+msgid "Panel address"
+msgstr ""
+
+msgid "Management key file"
+msgstr ""
+
+msgid "Enter the panel's management key in a text file readable only by you (chmod 600). Use the management key, not a model API key. The widget stores only the file path."
+msgstr ""
+
+msgid "Shows enabled Codex and Claude accounts on the server, including quota reset times. HTTP sends the management key without encryption; use it only on a trusted network or choose HTTPS. Token statistics still come from local logs."
+msgstr ""
+
+msgid "5 hours · %1"
+msgstr ""
+
+msgid "Monthly · %1"
+msgstr ""
+
+msgid "Enter a valid HTTP or HTTPS panel address in settings"
+msgstr ""
+
+msgid "Management key file is missing, empty or unreadable"
+msgstr ""
+
+msgid "Management key file must belong to you and be readable only by you (chmod 600)"
+msgstr ""
+
+msgid "Management key was rejected or remote management is disabled"
+msgstr ""
+
+msgid "Server account is missing its auth index"
+msgstr ""
+
+msgid "No enabled Codex or Claude accounts found on the server"
+msgstr ""
+
+msgid "The server returned an unsupported quota response"
+msgstr ""
+
+msgid "No quota source enabled"
+msgstr ""
+
+msgid "Choose quota sources in the widget settings"
+msgstr ""
+
+msgid "Hide account"
+msgstr ""
+
+msgid "Reveal account"
+msgstr ""
+
+msgid "%1 limit reset left"
+msgid_plural "%1 limit resets left"
+msgstr[0] ""
+msgstr[1] ""
+
+msgctxt "reset count, expiry date"
+msgid "%1 · expires %2"
+msgstr ""
+
+msgctxt "request settings could not be read from the panel"
+msgid "panel changed"
+msgstr ""
+
+msgid "Could not read the Claude request settings from the CLI Proxy API panel, so the last known ones are used. The widget needs an update."
+msgstr ""
