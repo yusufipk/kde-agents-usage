@@ -64,6 +64,8 @@ ColumnLayout {
         switch (w.key) {
         case "session":
             return w.model ? i18n("5 hours · %1", w.model) : i18n("5 hours");
+        case "daily":
+            return w.model ? i18n("Daily · %1", w.model) : i18n("Daily");
         case "weekly":
             return w.model ? i18n("Weekly · %1", w.model) : i18n("Weekly");
         case "monthly":
@@ -89,6 +91,12 @@ ColumnLayout {
             return i18n("Could not renew the Codex session, sign in again with codex login");
         case "codex_save_failed":
             return i18n("Could not save the renewed Codex session (%1), codex login may be needed", detail || "");
+        case "gemini_no_login":
+            return i18n("Gemini login not found, sign in via T3 Code or gemini");
+        case "gemini_expired":
+            return i18n("Gemini session expired, sign in again to renew it");
+        case "gemini_refresh_failed":
+            return i18n("Could not renew the Gemini session, sign in again");
         case "http":
             return i18n("HTTP error %1", detail || "");
         case "network":
@@ -183,10 +191,14 @@ ColumnLayout {
             required property var modelData
             required property int index
             property bool accountRevealed: false
+            property bool showMore: false
             readonly property string accountTitle: accountRevealed && modelData.accountLabel
                 ? modelData.accountProvider + " · " + modelData.accountLabel + " (CLI Proxy API)"
                 : modelData.name || modelData.id || ""
             readonly property var windows: modelData.windows || []
+            readonly property var primaryWindows: windows.filter(w => !w.secondary)
+            readonly property var secondaryWindows: windows.filter(w => !!w.secondary)
+            readonly property var visibleWindows: (showMore || primaryWindows.length === 0) ? windows : primaryWindows
             readonly property string errorMessage: modelData.errorCode ? limits.errorText(modelData.errorCode, modelData.errorDetail) : ""
             readonly property string staleHint: limits.plain(errorMessage) || i18n("Live data unavailable, showing cached values")
 
@@ -196,8 +208,10 @@ ColumnLayout {
             Connections {
                 target: limits
                 function onActiveChanged() {
-                    if (!limits.active)
+                    if (!limits.active) {
                         providerItem.accountRevealed = false;
+                        providerItem.showMore = false;
+                    }
                 }
             }
 
@@ -339,7 +353,7 @@ ColumnLayout {
             }
 
             Repeater {
-                model: providerItem.windows
+                model: providerItem.visibleWindows
 
                 delegate: ColumnLayout {
                     id: windowItem
@@ -409,6 +423,20 @@ ColumnLayout {
                         elide: Text.ElideRight
                     }
                 }
+            }
+
+            // Expand/collapse secondary quota pools (e.g. shared 3p or model-specific limits)
+            PlasmaComponents3.ToolButton {
+                Layout.alignment: Qt.AlignLeft
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                visible: providerItem.primaryWindows.length > 0 && providerItem.secondaryWindows.length > 0
+                flat: true
+                icon.name: providerItem.showMore ? "arrow-up" : "arrow-down"
+                icon.width: Kirigami.Units.iconSizes.small
+                icon.height: Kirigami.Units.iconSizes.small
+                text: providerItem.showMore ? i18n("Show less") : i18n("See more")
+                font: Kirigami.Theme.smallFont
+                onClicked: providerItem.showMore = !providerItem.showMore
             }
 
             // Manual limit resets the account can still spend

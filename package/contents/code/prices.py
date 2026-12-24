@@ -64,6 +64,16 @@ SNAPSHOT = {
     "gpt-5-codex": (1.25, 10, 0.125, 0, 0),
     "gpt-5-mini": (0.25, 2, 0.025, 0, 0),
     "gpt-5-nano": (0.05, 0.4, 0.005, 0, 0),
+    "gemini-2.5-pro": (1.25, 10, 0.125, 0, 0),
+    "gemini-2.5-flash": (0.3, 2.5, 0.03, 0, 0),
+    "gemini-2.5-flash-lite": (0.1, 0.4, 0.01, 0, 0),
+    "gemini-3-pro-preview": (2, 12, 0.2, 0, 0),
+    "gemini-3-flash-preview": (0.5, 3, 0.05, 0, 0),
+    "gemini-3.1-pro-preview": (2, 12, 0.2, 0, 0),
+    "gemini-3.1-flash-lite": (0.25, 1.5, 0.025, 0, 0),
+    "gemini-3.5-flash": (1.5, 9, 0.15, 0, 0),
+    "gemini-3.5-flash-lite": (0.3, 2.5, 0.03, 0, 0),
+    "gemini-3.8-flash": (0.75, 3.75, 0.075, 0, 0),
 }
 
 DATE_SUFFIX = re.compile(r"-\d{8}$")
@@ -78,14 +88,19 @@ def _rate(v):
 
 
 def _from_litellm(raw):
-    """Keep only plain model ids from Anthropic and OpenAI with usable rates."""
+    """Keep only plain model ids from Anthropic, OpenAI and Google with usable rates."""
     out = {}
     if not isinstance(raw, dict):
         return out
+    preferred = ("anthropic", "openai", "gemini")
+    allowed = preferred + ("vertex_ai-language-models",)
     for name, v in raw.items():
         if not isinstance(name, str) or not isinstance(v, dict) or "/" in name:
             continue
-        if v.get("litellm_provider") not in ("anthropic", "openai"):
+        provider = v.get("litellm_provider")
+        if provider not in allowed:
+            continue
+        if name in out and provider not in preferred:
             continue
         inp, outp = _rate(v.get("input_cost_per_token")), _rate(v.get("output_cost_per_token"))
         if inp is None or outp is None:
@@ -123,7 +138,11 @@ def _write(path, obj):
 
 def load(cache_dir):
     """Return (lookup function, date the prices are from)."""
-    path = os.path.join(cache_dir, "prices.json")
+    path = os.path.join(cache_dir, "prices-v2.json")
+    try:
+        os.unlink(os.path.join(cache_dir, "prices.json"))
+    except OSError:
+        pass
     try:
         with open(path) as f:
             stored = json.load(f)

@@ -48,13 +48,16 @@ PlasmoidItem {
             cmd += " --no-claude";
         if (!Plasmoid.configuration.codexEnabled)
             cmd += " --no-codex";
+        if (!Plasmoid.configuration.geminiEnabled)
+            cmd += " --no-gemini";
         if (Plasmoid.configuration.proxyEnabled)
             cmd += " --proxy-url " + shellQuote(Plasmoid.configuration.proxyUrl)
                 + " --proxy-key-file " + shellQuote(Plasmoid.configuration.proxyKeyFile);
         return cmd;
     }
     readonly property bool hasSources: Plasmoid.configuration.claudeEnabled
-        || Plasmoid.configuration.codexEnabled || Plasmoid.configuration.proxyEnabled
+        || Plasmoid.configuration.codexEnabled || Plasmoid.configuration.geminiEnabled
+        || Plasmoid.configuration.proxyEnabled
     readonly property string tokensCommand: scriptCommand("token_stats.py", true)
 
     onCommandChanged: {
@@ -145,8 +148,10 @@ PlasmoidItem {
         if (!usage || !usage.providers)
             return loading ? i18n("Loading…") : lastError;
         return usage.providers.map(p => {
-            const parts = (p.windows || []).map(w => {
-                let label = w.key === "session" ? i18n("5 hours") : w.key === "monthly" ? i18n("Monthly") : i18n("Weekly");
+            const windows = (p.windows || []).filter(w => !w.secondary || Number(w.usedPercent) > 0);
+            const shown = windows.length ? windows : (p.windows || []);
+            const parts = shown.map(w => {
+                let label = w.key === "session" ? i18n("5 hours") : w.key === "daily" ? i18n("Daily") : w.key === "monthly" ? i18n("Monthly") : i18n("Weekly");
                 if (w.model)
                     label += " · " + w.model;
                 return i18nc("tooltip, e.g. 5 hours: 76% left", "%1: %2% left", label, Math.round(100 - w.usedPercent));

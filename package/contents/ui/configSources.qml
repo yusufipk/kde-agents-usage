@@ -9,11 +9,13 @@ KCM.SimpleKCM {
 
     property alias cfg_claudeEnabled: claude.checked
     property alias cfg_codexEnabled: codex.checked
+    property alias cfg_geminiEnabled: gemini.checked
     property alias cfg_proxyEnabled: proxy.checked
     property alias cfg_proxyUrl: url.text
     property alias cfg_proxyKeyFile: keyFile.text
     property bool cfg_claudeEnabledDefault
     property bool cfg_codexEnabledDefault
+    property bool cfg_geminiEnabledDefault
     property bool cfg_proxyEnabledDefault
     property string cfg_proxyUrlDefault
     property string cfg_proxyKeyFileDefault
@@ -29,6 +31,11 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: codex
             text: i18n("Codex CLI")
+        }
+
+        QQC2.CheckBox {
+            id: gemini
+            text: i18n("Gemini")
         }
 
         QQC2.CheckBox {

@@ -136,7 +136,7 @@ class QuotaTests(unittest.TestCase):
             return json.loads(out.getvalue())
 
     def remote(self):
-        return self.invoke("--no-claude", "--no-codex", "--proxy-url", self.url,
+        return self.invoke("--no-claude", "--no-codex", "--no-gemini", "--proxy-url", self.url,
                            "--proxy-key-file", str(self.key))
 
     def test_v8_accounts_quotas_and_token_substitution(self):
@@ -182,8 +182,9 @@ class QuotaTests(unittest.TestCase):
     def test_no_sources_does_not_use_cached_providers_or_local_auth(self):
         self.remote()
         with patch.object(usage, "PROVIDERS", [("claude", "Claude", lambda: self.fail("disabled")),
-                                               ("codex", "Codex", lambda: self.fail("disabled"))]):
-            self.assertEqual(self.invoke("--no-claude", "--no-codex")["providers"], [])
+                                               ("codex", "Codex", lambda: self.fail("disabled")),
+                                               ("gemini", "Gemini", lambda: self.fail("disabled"))]):
+            self.assertEqual(self.invoke("--no-claude", "--no-codex", "--no-gemini")["providers"], [])
 
     def test_replaced_credential_does_not_inherit_old_quota(self):
         self.remote()
@@ -446,6 +447,228 @@ class QuotaTests(unittest.TestCase):
             usage.NoRedirect().redirect_request(usage.urllib.request.Request(self.url), None,
                                                 302, "redirect", {}, "https://other.invalid")
         caught.exception.close()
+
+    def test_gemini_t3_antigravity_quota_and_plan(self):
+        acp_dir = Path(self.tmp.name) / "providers" / "antigravity" / "abc" / "antigravity-acp"
+        acp_dir.mkdir(parents=True)
+        (acp_dir / "acp_token.json").write_text(json.dumps({
+            "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok",
+            "token_uri": "https://oauth2.googleapis.com/token", "project_id": "aicode-consumers",
+        }))
+        calls = []
+
+        def fake_form(url, headers, params):
+            calls.append(("form", url, params))
+            return {"access_token": "atok"}
+
+        def fake_json(url, headers, body=None):
+            calls.append(("json", url, body))
+            if url.endswith(":loadCodeAssist"):
+                return {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                        "cloudaicompanionProject": "aicode-consumers"}
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return {"groups": [
+                    {"displayName": "Gemini Models", "buckets": [
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.95, "resetTime": "2030-01-08T00:00:00Z"},
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8, "resetTime": "2030-01-01T05:00:00Z"},
+                    ]},
+                    {"displayName": "Gemini 4 Argon", "buckets": [
+                        {"bucketId": "argon-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": "2030-01-08T00:00:00Z"},
+                    ]},
+                    {"displayName": "Claude and GPT models", "buckets": [
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": "2030-01-08T00:00:00Z"},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.9, "resetTime": "2030-01-01T05:00:00Z"},
+                    ]},
+                ]}
+            self.fail("unexpected fallback url: " + url)
+
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", str(Path(self.tmp.name) / "providers/antigravity/*/antigravity-acp/acp_token.json")), \
+                patch.object(usage, "http_form", fake_form), patch.object(usage, "http_json", fake_json):
+            res = usage.fetch_gemini()
+        self.assertEqual(res["plan"], "AI Pro")
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"]), bool(w.get("secondary"))) for w in res["windows"]], [
+            ("session", None, 20, False),
+            ("weekly", None, 5, False),
+            ("weekly", "Gemini 4 Argon", 0, True),
+            ("session", "Claude & GPT", 10, True),
+            ("weekly", "Claude & GPT", 0, True),
+        ])
+
+    def test_gemini_summary_without_gemini_group_uses_per_model_quota(self):
+        acp_dir = Path(self.tmp.name) / "providers" / "antigravity" / "abc" / "antigravity-acp"
+        acp_dir.mkdir(parents=True)
+        (acp_dir / "acp_token.json").write_text(json.dumps({
+            "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok", "project_id": "p",
+        }))
+
+        def fake_json(url, headers, body=None):
+            if url.endswith(":loadCodeAssist"):
+                return {}
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return {"groups": [{"displayName": "Claude and GPT models", "buckets": [
+                    {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                    {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                ]}]}
+            if url.endswith(":retrieveUserQuota"):
+                return {"buckets": [
+                    {"modelId": "gemini-4-neon", "remainingFraction": 0.7, "resetTime": "2020-01-01T00:00:00Z"},
+                    {"modelId": "claude-opus-5-5", "remainingFraction": 1.0},
+                ]}
+            self.fail("unexpected url: " + url)
+
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", str(acp_dir / "acp_token.json")), \
+                patch.object(usage, "http_form", lambda *a: {"access_token": "atok"}), \
+                patch.object(usage, "http_json", fake_json):
+            res = usage.fetch_gemini()
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"]), bool(w.get("secondary"))) for w in res["windows"]], [
+            ("session", None, 30, False),
+            ("session", "Claude & GPT", 0, True),
+            ("weekly", "Claude & GPT", 0, True),
+        ])
+
+    def test_gemini_summary_top_level_buckets_and_disabled(self):
+        windows = usage.gemini_summary_windows({
+            "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.6},
+                {"bucketId": "gemini-daily", "window": "daily", "remainingFraction": 0.1, "disabled": True},
+            ],
+            "groups": [{"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+            ]}],
+        })
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"]), bool(w.get("secondary"))) for w in windows], [
+            ("session", None, 40, False),
+            ("session", "Claude & GPT", 0, True),
+        ])
+        # Top-level buckets are ignored when a Gemini group exists, and
+        # non-Gemini top-level buckets never count as the Gemini pool.
+        windows = usage.gemini_summary_windows({
+            "buckets": [{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.6},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.2}],
+            "groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.5},
+            ]}],
+        })
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"])) for w in windows], [("session", None, 50)])
+
+    def test_gemini_summary_kept_when_per_model_quota_fails(self):
+        acp_dir = Path(self.tmp.name) / "providers" / "antigravity" / "abc" / "antigravity-acp"
+        acp_dir.mkdir(parents=True)
+        (acp_dir / "acp_token.json").write_text(json.dumps({
+            "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok", "project_id": "p",
+        }))
+
+        def fake_json(url, headers, body=None):
+            if url.endswith(":loadCodeAssist"):
+                return {}
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return {"groups": [{"displayName": "Claude and GPT models", "buckets": [
+                    {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.9},
+                ]}]}
+            raise usage.urllib.error.HTTPError(url, 500, "boom", {}, None)
+
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", str(acp_dir / "acp_token.json")), \
+                patch.object(usage, "http_form", lambda *a: {"access_token": "atok"}), \
+                patch.object(usage, "http_json", fake_json):
+            res = usage.fetch_gemini()
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"])) for w in res["windows"]],
+                         [("session", "Claude & GPT", 10)])
+
+    def test_gemini_split_pro_and_flash_windows(self):
+        windows = usage.gemini_windows([
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.4, "resetTime": "2020-01-01T00:00:00Z"},
+            {"modelId": "gemini-3-flash", "remainingFraction": 0.9, "resetTime": "2020-01-01T00:00:00Z"},
+            {"modelId": "chat_20706", "remainingFraction": 0.0},
+        ], default_key="session")
+        self.assertEqual([(w["key"], w["model"], round(w["usedPercent"])) for w in windows],
+                         [("session", "Pro", 60), ("session", "Flash", 10)])
+
+    def test_gemini_cli_fallback_and_errors(self):
+        missing = str(Path(self.tmp.name) / "missing.json")
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", missing), patch.object(usage, "GEMINI_CREDS", missing):
+            with self.assertRaises(usage.FetchError) as err:
+                usage.fetch_gemini()
+        self.assertEqual(err.exception.code, "gemini_no_login")
+
+        creds = Path(self.tmp.name) / "oauth_creds.json"
+        creds.write_text(json.dumps({"access_token": "tok", "expiry_date": 1000}))
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", missing), patch.object(usage, "GEMINI_CREDS", str(creds)):
+            with self.assertRaises(usage.FetchError) as err:
+                usage.fetch_gemini()
+        self.assertEqual(err.exception.code, "gemini_expired")
+
+        creds.write_text(json.dumps({"access_token": "tok", "expiry_date": 4102444800000}))
+        def fake_json(url, headers, body=None):
+            if url.endswith(":loadCodeAssist"):
+                return {"currentTier": {"id": "free-tier", "name": "Free"}}
+            return {"buckets": [{"modelId": "gemini-2.5-flash", "remainingFraction": 0.75}]}
+        with patch.object(usage, "T3_ANTIGRAVITY_GLOB", missing), patch.object(usage, "GEMINI_CREDS", str(creds)), \
+                patch.object(usage, "http_json", fake_json):
+            res = usage.fetch_gemini()
+        self.assertEqual(res["plan"], "Free")
+        self.assertEqual(res["windows"][0]["key"], "daily")
+        self.assertAlmostEqual(res["windows"][0]["usedPercent"], 25.0)
+
+    def test_gemini_token_stats_and_prices(self):
+        import sqlite3
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import date, datetime, timezone
+        ts_spec = importlib.util.spec_from_file_location(
+            "token_stats", Path(__file__).resolve().parents[1] / "package/contents/code/token_stats.py")
+        ts = importlib.util.module_from_spec(ts_spec)
+        sys.modules["token_stats"] = ts
+        ts_spec.loader.exec_module(ts)
+
+        today_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        chats = Path(self.tmp.name) / "gemini_tmp" / "proj" / "chats"
+        chats.mkdir(parents=True)
+        (chats / "session-2026-11-20-abc.json").write_text(json.dumps({
+            "messages": [{
+                "timestamp": today_iso,
+                "model": "gemini-3-flash-preview",
+                "tokens": {"input": 1000, "output": 100, "cached": 600, "thoughts": 50, "tool": 0, "total": 1150},
+            }]
+        }))
+
+        db_path = Path(self.tmp.name) / "statev2.sqlite"
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal TEXT, provider TEXT, payload_json TEXT)")
+        con.execute("CREATE TABLE orchestration_v2_projection_provider_turns (thread_id TEXT, ordinal TEXT, completed_at TEXT, started_at TEXT, payload_json TEXT)")
+        con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('t1', '1', 'antigravity', ?)",
+                    (json.dumps({"modelSelection": {"model": "gemini-4-neon"}}),))
+        con.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('t1', '1', ?, ?, ?)",
+                    (today_iso, today_iso, json.dumps({"turnTokenUsage": {
+                        "inputTokens": 2000, "outputTokens": 200, "cachedInputTokens": 500, "cacheCreationTokens": 0}})))
+        con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('t2', '1', 'antigravity', ?)",
+                    (json.dumps({"modelSelection": {"model": "claude-opus-5-5"}}),))
+        con.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('t2', '1', ?, ?, ?)",
+                    (today_iso, today_iso, json.dumps({"turnTokenUsage": {
+                        "inputTokens": 9999, "outputTokens": 100, "cachedInputTokens": 0, "cacheCreationTokens": 0}})))
+        con.commit()
+        con.close()
+
+        empty = str(Path(self.tmp.name) / "empty")
+        cache = {"files": {}}
+        with patch.object(ts, "CLAUDE_DIR", empty), patch.object(ts, "CODEX_DIRS", [empty]), \
+                patch.object(ts, "GEMINI_DIR", str(Path(self.tmp.name) / "gemini_tmp")), \
+                patch.object(ts, "T3_STATE_DB", str(db_path)), \
+                patch.object(ts, "ProcessPoolExecutor", ThreadPoolExecutor):
+            ts.update(cache, date.today())
+            # Second update without file changes must not double-count
+            ts.update(cache, date.today())
+
+        with patch.object(ts.prices, "_fetch", return_value={}):
+            price_of, as_of = ts.prices.load(self.tmp.name)
+        summary = ts.summarise(cache, date.today(), price_of, as_of)
+        p1 = summary["periods"]["1"]
+        self.assertEqual(p1["gemini"], 1150 + 2200)
+        models = {m["name"]: m for m in p1["models"]}
+        self.assertIn("gemini-3-flash-preview", models)
+        self.assertIn("gemini-4-neon", models)
+        self.assertNotIn("claude-opus-5-5", models)
+        self.assertIsNotNone(models["gemini-3-flash-preview"]["cost"])
+        self.assertGreater(p1["cost"]["gemini"], 0)
 
 
 if __name__ == "__main__":

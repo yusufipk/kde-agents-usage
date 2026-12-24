@@ -28,7 +28,7 @@ msgid "Refresh"
 msgstr ""
 
 msgid ""
-"From local Claude Code and Codex logs; claude.ai chats are not included."
+"From local Claude Code, Codex and Gemini logs; claude.ai chats are not included."
 msgstr ""
 
 msgid "Refresh failed"
@@ -350,4 +350,28 @@ msgid "panel changed"
 msgstr ""
 
 msgid "Could not read the Claude request settings from the CLI Proxy API panel, so the last known ones are used. The widget needs an update."
+msgstr ""
+
+msgid "Gemini"
+msgstr ""
+
+msgid "Gemini: %1"
+msgstr ""
+
+msgid "Daily · %1"
+msgstr ""
+
+msgid "Gemini login not found, sign in via T3 Code or gemini"
+msgstr ""
+
+msgid "Gemini session expired, sign in again to renew it"
+msgstr ""
+
+msgid "Could not renew the Gemini session, sign in again"
+msgstr ""
+
+msgid "See more"
+msgstr ""
+
+msgid "Show less"
 msgstr ""

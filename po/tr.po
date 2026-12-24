@@ -16,8 +16,8 @@ msgstr "Tokenlar"
 msgid "Refresh"
 msgstr "Yenile"
 
-msgid "From local Claude Code and Codex logs; claude.ai chats are not included."
-msgstr "Yerel Claude Code ve Codex kayıtlarından; claude.ai sohbetleri dahil değil."
+msgid "From local Claude Code, Codex and Gemini logs; claude.ai chats are not included."
+msgstr "Yerel Claude Code, Codex ve Gemini kayıtlarından; claude.ai sohbetleri dahil değil."
 
 msgid "Refresh failed"
 msgstr "Yenileme başarısız"
@@ -337,3 +337,27 @@ msgstr "panel değişti"
 
 msgid "Could not read the Claude request settings from the CLI Proxy API panel, so the last known ones are used. The widget needs an update."
 msgstr "CLI Proxy API panelinden Claude istek ayarları okunamadı, bilinen son ayarlar kullanılıyor. Widget'ın güncellenmesi gerekiyor."
+
+msgid "Gemini"
+msgstr "Gemini"
+
+msgid "Gemini: %1"
+msgstr "Gemini: %1"
+
+msgid "Daily · %1"
+msgstr "Günlük · %1"
+
+msgid "Gemini login not found, sign in via T3 Code or gemini"
+msgstr "Gemini girişi bulunamadı, T3 Code veya gemini ile giriş yap"
+
+msgid "Gemini session expired, sign in again to renew it"
+msgstr "Gemini oturumunun süresi dolmuş, yenilemek için tekrar giriş yap"
+
+msgid "Could not renew the Gemini session, sign in again"
+msgstr "Gemini oturumu yenilenemedi, tekrar giriş yap"
+
+msgid "See more"
+msgstr "Daha fazla göster"
+
+msgid "Show less"
+msgstr "Daha az göster"

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Print remaining usage limits for Claude and OpenAI Codex as JSON.
+"""Print remaining usage limits for Claude, OpenAI Codex and Gemini as JSON.
 
-Reads the OAuth credentials that Claude Code and the Codex CLI already store
-on disk and asks each service for the current rate-limit windows. Stdlib only,
-so the plasmoid needs nothing beyond python3.
+Reads the OAuth credentials that Claude Code, the Codex CLI and Gemini / T3 Code
+Antigravity already store on disk and asks each service for the current
+rate-limit windows. Stdlib only, so the plasmoid needs nothing beyond python3.
 
 Output: {"fetchedAt": ISO, "providers": [Provider, ...]} where a Provider is
 {id, name, plan, ok, stale, errorCode, errorDetail,
@@ -19,6 +19,7 @@ previous numbers with stale=true.
 import base64
 import argparse
 import fcntl
+import glob
 import hashlib
 import http.client
 import json
@@ -28,6 +29,7 @@ import stat
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +39,8 @@ HOME = os.path.expanduser("~")
 CLAUDE_CREDS = os.path.join(HOME, ".claude", ".credentials.json")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CODEX_AUTH = os.path.join(CODEX_HOME, "auth.json")
+GEMINI_CREDS = os.path.join(os.environ.get("GEMINI_CLI_HOME") or os.path.join(HOME, ".gemini"), "oauth_creds.json")
+T3_ANTIGRAVITY_GLOB = os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "acp_token.json")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agents-usage")
 CACHE_FILE = os.path.join(CACHE_DIR, "limits-v2.json")
 
@@ -78,6 +82,10 @@ CODEX_CREDIT_HEADERS = {"Accept": "application/json", "OpenAI-Beta": "codex-1", 
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 # Public OAuth client id of the Codex CLI (the same value the CLI sends).
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+GEMINI_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GEMINI_ANTIGRAVITY_API = "https://daily-cloudcode-pa.googleapis.com"
+GEMINI_CLI_API = "https://cloudcode-pa.googleapis.com"
+GEMINI_ANTIGRAVITY_UA = "antigravity/3.0.0 linux/amd64"
 TIMEOUT = 15
 
 
@@ -109,12 +117,22 @@ def http_json(url, headers, body=None):
         return json.load(resp)
 
 
+def http_form(url, headers, params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(url, data=data, headers=dict(headers, **{"Content-Type": "application/x-www-form-urlencoded"}), method="POST")
+    with OPENER.open(req, timeout=TIMEOUT) as resp:
+        return json.load(resp)
+
+
 def iso_from_epoch(seconds):
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
 
 
-def window(key, used, resets_at, model=None):
-    return {"key": key, "model": model, "usedPercent": max(0.0, min(100.0, float(used))), "resetsAt": resets_at}
+def window(key, used, resets_at, model=None, secondary=False):
+    w = {"key": key, "model": model, "usedPercent": max(0.0, min(100.0, float(used))), "resetsAt": resets_at}
+    if secondary:
+        w["secondary"] = True
+    return w
 
 
 def claude_windows(data):
@@ -477,10 +495,306 @@ def fetch_codex():
             **codex_credits_or_usage(credits, data)}
 
 
+# Gemini
+
+
+def find_t3_antigravity_creds():
+    """Return the newest valid T3 Code Antigravity acp_token.json dict, or None."""
+    candidates = []
+    for path in glob.glob(T3_ANTIGRAVITY_GLOB):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        candidates.append((st.st_mtime, path))
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k]
+                                          for k in ("client_id", "client_secret", "refresh_token")):
+            return data
+    return None
+
+
+def gemini_plan(data):
+    if not isinstance(data, dict):
+        return None
+    paid = data.get("paidTier") if isinstance(data.get("paidTier"), dict) else {}
+    cur = data.get("currentTier") if isinstance(data.get("currentTier"), dict) else {}
+    name = paid.get("name") or (None if cur.get("id") == "free-tier" else cur.get("name"))
+    if isinstance(name, str) and name.strip():
+        name = name.strip()
+        return name[7:] if name.startswith("Google ") else name
+    if cur.get("id") == "free-tier":
+        return "Free"
+    return None
+
+
+def gemini_window_key(reset_at, default_key):
+    if reset_at:
+        try:
+            diff = parse_utc(reset_at).timestamp() - time.time()
+            if diff > 30 * 3600:
+                return "weekly"
+            if diff > 6 * 3600:
+                return "daily"
+        except ValueError:
+            pass
+    return default_key
+
+
+def gemini_windows(buckets, default_key="session"):
+    items = []
+    for b in buckets if isinstance(buckets, list) else []:
+        if not isinstance(b, dict):
+            continue
+        mid = b.get("modelId")
+        frac = b.get("remainingFraction")
+        if not isinstance(mid, str) or not mid.lower().startswith("gemini-"):
+            continue
+        if isinstance(frac, bool) or not isinstance(frac, (int, float)):
+            continue
+        used = (1.0 - max(0.0, min(1.0, float(frac)))) * 100.0
+        items.append((mid.lower(), used, b.get("resetTime") or None))
+    non_image = [it for it in items if "-image" not in it[0]]
+    if non_image:
+        items = non_image
+    if not items:
+        return []
+
+    def earliest(resets):
+        best, best_ts = None, None
+        for r in resets:
+            if not r:
+                continue
+            try:
+                ts = parse_utc(r).timestamp()
+            except ValueError:
+                if best is None:
+                    best = r
+                continue
+            if best_ts is None or ts < best_ts:
+                best, best_ts = r, ts
+        return best
+
+    groups = {}
+    for mid, used, reset in items:
+        fam = "Flash" if "flash" in mid else "Pro"
+        groups.setdefault(fam, []).append((used, reset))
+
+    summarised = []
+    for fam in ("Pro", "Flash"):
+        if fam in groups:
+            used = max(u for u, _ in groups[fam])
+            reset = earliest(r for _, r in groups[fam])
+            summarised.append((fam, used, reset))
+
+    if len(summarised) == 1 or (
+        len(summarised) == 2
+        and abs(summarised[0][1] - summarised[1][1]) < 0.5
+        and summarised[0][2] == summarised[1][2]
+    ):
+        used = max(u for _, u, _ in summarised)
+        reset = earliest(r for _, _, r in summarised)
+        return [window(gemini_window_key(reset, default_key), used, reset)]
+
+    return [window(gemini_window_key(reset, default_key), used, reset, fam)
+            for fam, used, reset in summarised]
+
+
+GEMINI_SUMMARY_WINDOW_KEYS = {
+    "5h": "session",
+    "session": "session",
+    "daily": "daily",
+    "24h": "daily",
+    "weekly": "weekly",
+    "7d": "weekly",
+    "monthly": "monthly",
+    "30d": "monthly",
+}
+GEMINI_WINDOW_ORDER = {"session": 0, "daily": 1, "weekly": 2, "monthly": 3}
+
+
+def gemini_group_label(name):
+    if not isinstance(name, str) or not name.strip():
+        return None
+    clean = name.strip()
+    low = clean.lower()
+    if low in ("gemini", "gemini models"):
+        return None
+    if low == "claude and gpt models":
+        return "Claude & GPT"
+    if low.endswith(" models"):
+        clean = clean[:-7].strip()
+    return clean
+
+
+def gemini_summary_windows(data):
+    """Parse v1internal:retrieveUserQuotaSummary groups into ordered windows.
+
+    The main Gemini pool is primary (shown by default: 5 hours + Weekly);
+    model-specific or shared third-party pools are marked secondary so the UI
+    can reveal them behind a 'See more' toggle.
+    """
+    if not isinstance(data, dict):
+        return []
+    groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    # The response proto also has a top-level `buckets` list next to `groups`.
+    # Use its gemini-* buckets as the main pool only when no group already is
+    # the Gemini pool, so the same limit is never shown twice.
+    has_gemini_group = any(isinstance(g, dict) and gemini_group_label(g.get("displayName")) is None
+                           for g in groups)
+    top = data.get("buckets") if isinstance(data.get("buckets"), list) else []
+    top = [b for b in top if isinstance(b, dict) and str(b.get("bucketId") or "").lower().startswith("gemini-")]
+    if top and not has_gemini_group:
+        groups = [{"displayName": "", "buckets": top}] + groups
+    parsed_groups = []
+    for g in groups:
+        if not isinstance(g, dict) or not isinstance(g.get("buckets"), list):
+            continue
+        display = g.get("displayName") or ""
+        label = gemini_group_label(display)
+        buckets = []
+        is_primary_gemini = label is None
+        for b in g["buckets"]:
+            if not isinstance(b, dict) or b.get("disabled") is True:
+                continue
+            frac = b.get("remainingFraction")
+            if isinstance(frac, bool) or not isinstance(frac, (int, float)):
+                continue
+            bid = str(b.get("bucketId") or "").lower()
+            if bid in ("gemini-5h", "gemini-weekly") and label is None:
+                is_primary_gemini = True
+            used = (1.0 - max(0.0, min(1.0, float(frac)))) * 100.0
+            reset = b.get("resetTime") or None
+            wraw = str(b.get("window") or "").lower()
+            key = GEMINI_SUMMARY_WINDOW_KEYS.get(wraw) or gemini_window_key(reset, "session")
+            buckets.append((GEMINI_WINDOW_ORDER.get(key, 9), key, used, reset))
+        if not buckets:
+            continue
+        buckets.sort(key=lambda item: item[0])
+        # Sort order: primary Gemini first, then other Gemini groups, then 3p groups.
+        rank = 0 if is_primary_gemini else (1 if "gemini" in display.lower() else 2)
+        parsed_groups.append((rank, is_primary_gemini, label, buckets))
+
+    parsed_groups.sort(key=lambda item: item[0])
+    has_primary = any(is_prim for _, is_prim, _, _ in parsed_groups)
+    windows = []
+    for _, is_primary, label, buckets in parsed_groups:
+        secondary = has_primary and not is_primary
+        for _, key, used, reset in buckets:
+            windows.append(window(key, used, reset, None if is_primary else label, secondary=secondary))
+    return windows
+
+
+def fetch_gemini():
+    t3 = find_t3_antigravity_creds()
+    if t3 is not None:
+        token_uri = t3.get("token_uri") or GEMINI_TOKEN_URL
+        parts = urlsplit(token_uri)
+        if parts.scheme != "https" or parts.hostname != "oauth2.googleapis.com":
+            token_uri = GEMINI_TOKEN_URL
+        try:
+            tok_resp = http_form(token_uri, {"User-Agent": GEMINI_ANTIGRAVITY_UA}, {
+                "client_id": t3["client_id"],
+                "client_secret": t3["client_secret"],
+                "refresh_token": t3["refresh_token"],
+                "grant_type": "refresh_token",
+            })
+            access_token = tok_resp["access_token"]
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise FetchError("gemini_refresh_failed")
+        except (KeyError, ValueError, TypeError):
+            raise FetchError("gemini_refresh_failed")
+        api_base = GEMINI_ANTIGRAVITY_API
+        user_agent = GEMINI_ANTIGRAVITY_UA
+        load_body = {"metadata": {"ideType": "ANTIGRAVITY"}}
+        project = t3.get("project_id")
+        default_key = "session"
+        use_summary = True
+    else:
+        try:
+            with open(GEMINI_CREDS) as f:
+                oauth = json.load(f)
+            access_token = oauth["access_token"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise FetchError("gemini_no_login")
+        expiry = oauth.get("expiry_date") or 0
+        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry / 1000 < time.time() + 30:
+            raise FetchError("gemini_expired")
+        api_base = GEMINI_CLI_API
+        user_agent = "gemini-cli"
+        load_body = {"metadata": {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}}
+        project = None
+        default_key = "daily"
+        use_summary = False
+
+    headers = {"Authorization": "Bearer " + access_token, "User-Agent": user_agent}
+    load_data = None
+    try:
+        load_data = http_json(api_base + "/v1internal:loadCodeAssist", headers, load_body)
+        if isinstance(load_data, dict) and load_data.get("cloudaicompanionProject"):
+            project = load_data["cloudaicompanionProject"]
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403):
+            raise FetchError("gemini_expired")
+    except Exception:
+        pass
+
+    payload = {"project": project} if project else {}
+
+    def per_model_windows():
+        quota_data = http_json(api_base + "/v1internal:retrieveUserQuota", headers, payload)
+        return gemini_windows((quota_data or {}).get("buckets") if isinstance(quota_data, dict) else [], default_key)
+
+    windows = []
+    if use_summary:
+        try:
+            summary_data = http_json(api_base + "/v1internal:retrieveUserQuotaSummary", headers, payload)
+            windows = gemini_summary_windows(summary_data)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (401, 403):
+                raise FetchError("gemini_expired")
+        except Exception:
+            pass
+
+    if windows and not any(w["model"] is None for w in windows):
+        # The summary can come back with only the shared third-party pool
+        # ("Claude and GPT models") and no Gemini group. Take Gemini's own
+        # limits from the per-model quota then and move the summary groups
+        # behind the "See more" toggle. A failure here keeps the summary.
+        try:
+            own = per_model_windows()
+        except urllib.error.HTTPError as e:
+            e.close()
+            own = []
+        except Exception:
+            own = []
+        if own:
+            windows = own + [dict(w, secondary=True) for w in windows]
+
+    if not windows:
+        try:
+            windows = per_model_windows()
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (401, 403):
+                raise FetchError("gemini_expired")
+            raise FetchError("http", str(e.code))
+
+    return {"plan": gemini_plan(load_data), "windows": windows, "resetCredits": None, "resetCreditsEndAt": None}
+
+
 # Main
 
 
-PROVIDERS = (("claude", "Claude", fetch_claude), ("codex", "Codex", fetch_codex))
+PROVIDERS = (("claude", "Claude", fetch_claude), ("codex", "Codex", fetch_codex), ("gemini", "Gemini", fetch_gemini))
 
 
 def proxy_base(url):
@@ -822,6 +1136,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-claude", action="store_true")
     parser.add_argument("--no-codex", action="store_true")
+    parser.add_argument("--no-gemini", action="store_true")
     parser.add_argument("--proxy-url")
     parser.add_argument("--proxy-key-file", default="")
     args = parser.parse_args()

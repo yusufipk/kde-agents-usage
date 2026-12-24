@@ -6,6 +6,7 @@
     <group name="General">
         <entry name="claudeEnabled" type="Bool"><default>true</default></entry>
         <entry name="codexEnabled" type="Bool"><default>true</default></entry>
+        <entry name="geminiEnabled" type="Bool"><default>true</default></entry>
         <entry name="proxyEnabled" type="Bool"><default>false</default></entry>
         <entry name="proxyUrl" type="String"><default></default></entry>
         <entry name="proxyKeyFile" type="String"><default></default></entry>

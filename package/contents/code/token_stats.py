@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Print daily and per-model token totals from local Claude Code and Codex logs.
+"""Print daily and per-model token totals from local Claude Code, Codex and Gemini logs.
 
 Claude Code writes one JSON line per API response under ~/.claude/projects,
-the Codex CLI writes cumulative token counters into ~/.codex/sessions. Both are
-append-only, so each file is parsed once and afterwards only from the byte
-offset reached last time; the per-file results live in a cache. Only the last
-RETENTION_DAYS days are kept.
+the Codex CLI writes cumulative token counters into ~/.codex/sessions, Gemini
+CLI writes session JSON files under ~/.gemini/tmp/*/chats, and T3 Code records
+Antigravity Gemini turn totals in ~/.t3/userdata/statev2.sqlite. Append-only
+JSONL files are parsed incrementally from the last byte offset; rewritten JSON
+sessions and the T3 Code SQLite store are re-read when their size or mtime
+changes. Only the last RETENTION_DAYS days are kept.
 
-Output: {generatedAt, scanning, daily: [{date, claude, codex}] (last 365 days),
-pricesAsOf, periods: {"1"|"7"|"30"|"60"|"90"|"365": {claude, codex, cost: {claude, codex},
-unpriced: {claude, codex}, models: [Model]}}} where a Model is
-{name, provider, total, input, output, cacheRead, cacheWrite, cost}. cost is the
-USD the tokens would cost at API list prices; tokens of models without a known
-price are left out of it and counted in unpriced, and such a Model has cost null.
+Output: {generatedAt, scanning, daily: [{date, claude, codex, gemini}] (last 365 days),
+pricesAsOf, periods: {"1"|"7"|"30"|"60"|"90"|"365": {claude, codex, gemini,
+cost: {claude, codex, gemini}, unpriced: {claude, codex, gemini}, models: [Model]}}}
+where a Model is {name, provider, total, input, output, cacheRead, cacheWrite, cost}.
+cost is the USD the tokens would cost at API list prices; tokens of models without
+a known price are left out of it and counted in unpriced, and such a Model has cost null.
 """
 
 import fcntl
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -33,8 +36,10 @@ HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "projects")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CODEX_DIRS = [os.path.join(CODEX_HOME, "sessions"), os.path.join(CODEX_HOME, "archived_sessions")]
+GEMINI_DIR = os.path.join(os.environ.get("GEMINI_CLI_HOME") or os.path.join(HOME, ".gemini"), "tmp")
+T3_STATE_DB = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agents-usage")
-CACHE_FILE = os.path.join(CACHE_DIR, "tokens-v4.json")
+CACHE_FILE = os.path.join(CACHE_DIR, "tokens-v5.json")
 RETENTION_DAYS = 366
 WORKERS = 4
 
@@ -155,15 +160,93 @@ def codex_comps(u):
     ]
 
 
+def parse_gemini_session(path):
+    """Return contrib from a Gemini CLI session-*.json file."""
+    with open(path) as f:
+        data = json.load(f)
+    contrib = {}
+    if not isinstance(data, dict):
+        return contrib
+    for msg in data.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        t = msg.get("tokens")
+        ts = msg.get("timestamp")
+        if not isinstance(t, dict) or not isinstance(ts, str):
+            continue
+        try:
+            day = local_day(ts)
+        except ValueError:
+            continue
+        cached = int(t.get("cached") or 0)
+        inp = max(0, int(t.get("input") or 0) - cached)
+        outp = int(t.get("output") or 0) + int(t.get("thoughts") or 0) + int(t.get("tool") or 0)
+        comps = [inp, outp, cached, 0, 0]
+        if sum(comps) > 0:
+            add(contrib, day, msg.get("model") or "gemini", comps)
+    return contrib
+
+
+def parse_t3_antigravity(path):
+    """Return contrib for Gemini/Antigravity turns recorded in T3 Code's statev2.sqlite."""
+    contrib = {}
+    con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=2.0)
+    try:
+        rows = con.execute("""
+            SELECT t.completed_at, t.started_at, t.payload_json, r.payload_json
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_provider_turns t
+              ON t.thread_id = r.thread_id AND t.ordinal = r.ordinal
+            WHERE r.provider = 'antigravity'
+        """).fetchall()
+    finally:
+        con.close()
+    for completed_at, started_at, tp, rp in rows:
+        try:
+            td = json.loads(tp) if tp else {}
+            rd = json.loads(rp) if rp else {}
+        except ValueError:
+            continue
+        u = td.get("turnTokenUsage")
+        if not isinstance(u, dict):
+            continue
+        model = (rd.get("modelSelection") or {}).get("model") or "gemini"
+        low = model.lower()
+        # Claude and Codex models run elsewhere have their own logs; keep Gemini/Antigravity here.
+        if low.startswith(("claude", "gpt-", "codex")):
+            continue
+        ts = completed_at or started_at
+        if not isinstance(ts, str):
+            continue
+        try:
+            day = local_day(ts)
+        except ValueError:
+            continue
+        cached = int(u.get("cachedInputTokens") or 0)
+        write = int(u.get("cacheCreationTokens") or 0)
+        inp = max(0, int(u.get("inputTokens") or 0) - cached - write)
+        outp = int(u.get("outputTokens") or 0)
+        comps = [inp, outp, cached, write, 0]
+        if sum(comps) > 0:
+            add(contrib, day, model, comps)
+    return contrib
+
+
 def parse(job):
     kind, path, offset, state = job
     try:
         if kind == "claude":
             records, new_offset = parse_claude(path, offset)
             return path, records, new_offset, None
-        contrib, new_offset, new_state = parse_codex(path, offset, state)
-        return path, contrib, new_offset, new_state
-    except OSError:
+        if kind == "codex":
+            contrib, new_offset, new_state = parse_codex(path, offset, state)
+            return path, contrib, new_offset, new_state
+        if kind == "gemini_session":
+            return path, parse_gemini_session(path), 0, None
+        if kind == "t3_antigravity":
+            return path, parse_t3_antigravity(path), 0, None
+        return path, None, offset, state
+    except (OSError, ValueError, sqlite3.Error):
         return path, None, offset, state
 
 
@@ -182,6 +265,33 @@ def list_files(cutoff_ts):
                         continue
                     if st.st_mtime >= cutoff_ts:
                         found[p] = (kind, st.st_size, st.st_mtime)
+    if os.path.isdir(GEMINI_DIR):
+        for dirpath, _, names in os.walk(GEMINI_DIR):
+            if os.path.basename(dirpath) != "chats":
+                continue
+            for n in names:
+                if not (n.startswith("session-") and n.endswith(".json")):
+                    continue
+                p = os.path.join(dirpath, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff_ts:
+                    found[p] = ("gemini_session", st.st_size, st.st_mtime)
+    if os.path.isfile(T3_STATE_DB):
+        try:
+            st = os.stat(T3_STATE_DB)
+            size, mtime = st.st_size, st.st_mtime
+            try:
+                wal = os.stat(T3_STATE_DB + "-wal")
+                size += wal.st_size
+                mtime = max(mtime, wal.st_mtime)
+            except OSError:
+                pass
+            found[T3_STATE_DB] = ("t3_antigravity", size, mtime)
+        except OSError:
+            pass
     return found
 
 
@@ -218,12 +328,13 @@ def update(cache, today):
 
     jobs = []
     for p, (kind, size, mtime) in found.items():
+        provider = "gemini" if kind in ("gemini_session", "t3_antigravity") else kind
         entry = files.get(p)
         if entry and entry["size"] == size and entry["mtime"] == mtime:
             continue
-        if not entry or size < entry["offset"]:
-            # New or rewritten file: start over.
-            entry = files[p] = {"kind": kind, "offset": 0, "state": {}, "contrib": {}, "ids": {}, "size": -1, "mtime": 0}
+        if not entry or (kind not in ("gemini_session", "t3_antigravity") and size < entry["offset"]):
+            # New or rewritten append-only file: start over.
+            entry = files[p] = {"kind": provider, "offset": 0, "state": {}, "contrib": {}, "ids": {}, "size": -1, "mtime": 0}
         jobs.append((kind, p, entry["offset"], entry["state"]))
 
     if jobs:
@@ -264,6 +375,8 @@ def update(cache, today):
                 if any(diff):
                     old[2] = new
                     add(entry["contrib"], old[0], old[1], diff)
+        elif entry["kind"] == "gemini":
+            entry["contrib"] = data
         else:
             entry["state"] = state
             for day, models in data.items():
@@ -292,15 +405,16 @@ def pretty_model(provider, model):
 
 def summarise(cache, today, price_of, prices_as_of):
     all_days = [(today - timedelta(days=i)).isoformat() for i in range(364, -1, -1)]
-    daily = {d: {"date": d, "claude": 0, "codex": 0} for d in all_days}
+    daily = {d: {"date": d, "claude": 0, "codex": 0, "gemini": 0} for d in all_days}
     periods = {}
     for n in (1, 7, 30, 60, 90, 365):
         periods[str(n)] = {
             "first": (today - timedelta(days=n - 1)).isoformat(),
             "claude": 0,
             "codex": 0,
-            "cost": {"claude": 0.0, "codex": 0.0},
-            "unpriced": {"claude": 0, "codex": 0},
+            "gemini": 0,
+            "cost": {"claude": 0.0, "codex": 0.0, "gemini": 0.0},
+            "unpriced": {"claude": 0, "codex": 0, "gemini": 0},
             "models": {},
         }
 
@@ -350,6 +464,7 @@ def summarise(cache, today, price_of, prices_as_of):
         out[key] = {
             "claude": p["claude"],
             "codex": p["codex"],
+            "gemini": p["gemini"],
             "cost": {k: round(v, 4) for k, v in p["cost"].items()},
             "unpriced": p["unpriced"],
             "models": models,
@@ -366,7 +481,7 @@ def summarise(cache, today, price_of, prices_as_of):
 def main():
     os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
     # Earlier cache formats hold the same log metadata; do not leave them behind.
-    for old in ("tokens-v1.json", "tokens-v2.json", "tokens-v3.json"):
+    for old in ("tokens-v1.json", "tokens-v2.json", "tokens-v3.json", "tokens-v4.json"):
         try:
             os.unlink(os.path.join(CACHE_DIR, old))
         except FileNotFoundError:
