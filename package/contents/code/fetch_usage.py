@@ -7,17 +7,19 @@ rate-limit windows. Stdlib only, so the plasmoid needs nothing beyond python3.
 
 Output: {"fetchedAt": ISO, "providers": [Provider, ...]} where a Provider is
 {id, name, plan, ok, stale, errorCode, errorDetail,
-windows: [{key, model, usedPercent, resetsAt}], resetCredits, resetCreditsEndAt},
-where resetCredits is how many manual limit resets the account has left and
+windows: [{key, model, usedPercent, resetsAt}], resetCredits, resetCreditsEndAt,
+fetchedAt}, where resetCredits is how many manual limit resets the account has left and
 resetCreditsEndAt when the earliest of them expires (both null when the service
 does not report them). Error codes and window keys
 are turned into localised text by the QML side.
 The last good result per provider is cached, so a failed fetch still shows the
-previous numbers with stale=true.
+previous numbers with stale=true. The outer fetchedAt is that of the oldest live
+result, or the time of the run when there is none.
 """
 
 import base64
 import argparse
+import contextlib
 import fcntl
 import glob
 import hashlib
@@ -1111,25 +1113,116 @@ def expire_reset_credits(result):
 def load_cache():
     try:
         with open(CACHE_FILE) as f:
-            return json.load(f)
+            cache = json.load(f)
     except (OSError, ValueError):
-        return {}
+        cache = {}
+    return cache if isinstance(cache, dict) else {}
 
 
-def run(entry):
-    pid, name, fn = entry[:3]
+@contextlib.contextmanager
+def cache_lock(name):
+    """credits_lock, or no lock at all when the cache dir is unusable."""
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(credits_lock(name))
+        except OSError:
+            pass
+        yield
+
+
+def login_hash(pid):
+    """Tells one login of a local source from the next, whose id stays the same.
+
+    None for a proxy account, whose id already contains it, and without a login.
+    """
+    creds = find_t3_antigravity_creds() if pid == "gemini" else None
+    path = {"claude": CLAUDE_CREDS, "codex": CODEX_AUTH, "gemini": GEMINI_CREDS}.get(pid)
+    if creds is None and path:
+        try:
+            with open(path, "rb") as f:
+                creds = f.read()
+        except OSError:
+            pass
+    return hashlib.sha256(repr(creds).encode()).hexdigest() if creds else None
+
+
+def recent_result(pid, login, max_age):
+    """The stored result for pid if it is at most max_age seconds old, else None."""
+    entry = load_cache().get(pid)
     try:
-        return pid, name, fn(), None
+        age = time.time() - datetime.fromisoformat(entry["fetchedAt"]).timestamp()
+        # A window that has reset since then has new numbers to fetch.
+        if entry.get("login") == login and 0 <= age <= max_age and all(expire_window(w) is w for w in entry["windows"]):
+            return entry
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def recent_failure(path, login, started):
+    """The error another instance met after this run started, else None."""
+    try:
+        with open(path) as f:
+            last = json.load(f)
+        if last["login"] == login and started <= last["failedAt"] <= time.time():
+            code, detail = last["error"]
+            return code, detail
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def read_account(pid, fn, login):
+    """(result, None) with the result stored, or (None, (error code, detail))."""
+    try:
+        result = dict(fn(), fetchedAt=iso_from_epoch(time.time()), login=login)
     except FetchError as e:
-        return pid, name, None, (e.code, e.detail)
+        return None, (e.code, e.detail)
     except ValueError:
         # http.client quotes an invalid header value, i.e. the token, in its message.
-        return pid, name, None, ("bad_credentials", None)
+        return None, ("bad_credentials", None)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         reason = getattr(e, "reason", e)
-        return pid, name, None, ("network", str(reason))
+        return None, ("network", str(reason))
     except Exception as e:  # never let one provider break the whole popup
-        return pid, name, None, ("unknown", "%s: %s" % (type(e).__name__, e))
+        return None, ("unknown", "%s: %s" % (type(e).__name__, e))
+    try:
+        # Other accounts and widget instances write the same file.
+        with cache_lock("limits.lock"):
+            write_json_atomic(CACHE_FILE, dict(load_cache(), **{pid: result}))
+    except OSError:
+        pass  # the read still counts for this run
+    return result, None
+
+
+def read_shared(pid, fn, max_age, started):
+    """read_account, or what another widget instance got from it: a result of the
+    last max_age seconds, or a failure since this run started."""
+    # Held across the read, so an instance that starts at the same moment
+    # waits and then finds the answer instead of sending the same requests.
+    # One lock per account, so that different ones are read in parallel.
+    name = "limits-" + hashlib.sha256(pid.encode()).hexdigest()[:16]
+    failure = os.path.join(CACHE_DIR, name + ".failed.json")
+    with cache_lock(name + ".lock"):
+        # Taken before the read: a login that changes meanwhile is asked again.
+        login = login_hash(pid)
+        result = recent_result(pid, login, max_age)
+        error = None if result else recent_failure(failure, login, started)
+        if not result and not error:
+            result, error = read_account(pid, fn, login)
+            if error:
+                try:
+                    write_json_atomic(failure, {"failedAt": time.time(), "login": login, "error": error})
+                except OSError:
+                    pass
+        return result, error
+
+
+def run(entry, max_age=0, started=0):
+    pid, name, fn = entry[:3]
+    if max_age > 0:
+        return pid, name, *read_shared(pid, fn, max_age, started)
+    return pid, name, *read_account(pid, fn, login_hash(pid))
 
 
 def main():
@@ -1139,8 +1232,10 @@ def main():
     parser.add_argument("--no-gemini", action="store_true")
     parser.add_argument("--proxy-url")
     parser.add_argument("--proxy-key-file", default="")
+    parser.add_argument("--max-age", type=float, default=0, metavar="SECONDS",
+                        help="reuse an account's stored result up to this old instead of asking again")
     args = parser.parse_args()
-    cache = load_cache()
+    started = time.time()
     panel_changed = False
     entries = [e for e in PROVIDERS if not getattr(args, "no_" + e[0])]
     proxy_error = None
@@ -1166,19 +1261,20 @@ def main():
             CLAUDE_GRANTS_URL, CLAUDE_HEADERS = profile["claudeGrantsUrl"], profile["claudeHeaders"]
             CODEX_HEADERS, CODEX_CREDIT_HEADERS = profile["codexHeaders"], profile["codexCreditHeaders"]
     with ThreadPoolExecutor(max(1, min(8, len(entries)))) as pool:
-        results = list(pool.map(run, entries))
+        results = list(pool.map(lambda e: run(e, args.max_age, started), entries))
+    cache = load_cache()
     account_metadata = {e[0]: e[3] for e in entries if len(e) > 3}
 
     providers = []
     for pid, name, result, error in results:
         if result is not None:
-            cache[pid] = result
             providers.append({"id": pid, "name": name, "ok": True, "stale": False, "errorCode": None, "errorDetail": None, **result})
         elif pid in cache:
             cached = dict(expire_reset_credits(cache[pid]), windows=[expire_window(w) for w in cache[pid].get("windows", [])])
             providers.append({"id": pid, "name": name, "ok": False, "stale": True, "errorCode": error[0], "errorDetail": error[1], **cached})
         else:
             providers.append({"id": pid, "name": name, "ok": False, "stale": False, "errorCode": error[0], "errorDetail": error[1], "plan": None, "windows": []})
+        providers[-1].pop("login", None)
         # Identity comes from discovery even when the first quota request fails.
         providers[-1].update(account_metadata.get(pid, {}))
         if panel_changed:
@@ -1189,15 +1285,15 @@ def main():
                           "errorCode": proxy_error[0], "errorDetail": proxy_error[1], "plan": None, "windows": []})
 
     try:
-        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-        write_json_atomic(CACHE_FILE, cache)
         # Pre-localisation cache file, superseded by limits-v2.json.
         if os.path.exists(os.path.join(CACHE_DIR, "last.json")):
             os.unlink(os.path.join(CACHE_DIR, "last.json"))
     except OSError:
         pass
 
-    print(json.dumps({"fetchedAt": datetime.now(timezone.utc).isoformat(), "providers": providers}, ensure_ascii=False))
+    # The popup shows this as the time of its numbers, so the oldest live one counts.
+    fetched_at = min((p["fetchedAt"] for p in providers if p["ok"]), default=iso_from_epoch(time.time()))
+    print(json.dumps({"fetchedAt": fetched_at, "providers": providers}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

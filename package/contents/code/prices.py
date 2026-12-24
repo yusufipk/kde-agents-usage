@@ -88,19 +88,28 @@ def _rate(v):
 
 
 def _from_litellm(raw):
-    """Keep only plain model ids from Anthropic, OpenAI and Google with usable rates."""
-    out = {}
+    """Keep only model ids from Anthropic, OpenAI and Google with usable rates.
+
+    Newer Gemini models are listed only as gemini/<id>. The logs carry the
+    plain id, so that prefix is dropped; other prefixed names stay out.
+    """
+    out, prefixed = {}, {}
     if not isinstance(raw, dict):
         return out
     preferred = ("anthropic", "openai", "gemini")
     allowed = preferred + ("vertex_ai-language-models",)
     for name, v in raw.items():
-        if not isinstance(name, str) or not isinstance(v, dict) or "/" in name:
+        if not isinstance(name, str) or not isinstance(v, dict):
             continue
         provider = v.get("litellm_provider")
         if provider not in allowed:
             continue
-        if name in out and provider not in preferred:
+        found = out
+        if provider == "gemini" and name.startswith("gemini/"):
+            found, name = prefixed, name[len("gemini/"):]
+        if "/" in name:
+            continue
+        if name in found and provider not in preferred:
             continue
         inp, outp = _rate(v.get("input_cost_per_token")), _rate(v.get("output_cost_per_token"))
         if inp is None or outp is None:
@@ -112,8 +121,8 @@ def _from_litellm(raw):
             read = inp
         if write is None:
             write = 0.0
-        out[name] = [inp, outp, read, write, write1h if write1h is not None else write]
-    return out
+        found[name] = [inp, outp, read, write, write1h if write1h is not None else write]
+    return {**prefixed, **out}
 
 
 def _fetch():
@@ -136,20 +145,29 @@ def _write(path, obj):
         raise
 
 
-def load(cache_dir):
-    """Return (lookup function, date the prices are from)."""
-    path = os.path.join(cache_dir, "prices-v2.json")
-    try:
-        os.unlink(os.path.join(cache_dir, "prices.json"))
-    except OSError:
-        pass
+def _stored(path):
     try:
         with open(path) as f:
             stored = json.load(f)
-        if not isinstance(stored, dict):
-            stored = {}
     except (OSError, ValueError):
         stored = {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _models(stored):
+    return stored.get("models") if isinstance(stored.get("models"), dict) else {}
+
+
+def load(cache_dir):
+    """Return (lookup function, date the prices are from)."""
+    path = os.path.join(cache_dir, "prices-v3.json")
+    stored = _stored(path)
+    if _models(stored):  # until then the older list is the fallback
+        for old in ("prices.json", "prices-v2.json"):
+            try:
+                os.unlink(os.path.join(cache_dir, old))
+            except OSError:
+                pass
 
     now = time.time()
 
@@ -160,7 +178,7 @@ def load(cache_dir):
 
     fetched_at = stamp(stored.get("fetchedAt"))
     tried_at = stamp(stored.get("triedAt"))
-    models = stored.get("models") if isinstance(stored.get("models"), dict) else {}
+    models = _models(stored)
     if now - fetched_at > FETCH_EVERY and now - tried_at > RETRY_AFTER:
         try:
             fresh = _fetch()
@@ -173,6 +191,10 @@ def load(cache_dir):
             _write(path, {"fetchedAt": fetched_at, "triedAt": now, "models": models})
         except OSError:
             pass
+    if not models:
+        # Same format, it only lacks the names listed with a gemini/ prefix.
+        stored = _stored(os.path.join(cache_dir, "prices-v2.json"))
+        models, fetched_at = _models(stored), stamp(stored.get("fetchedAt"))
 
     live = {}
     for name, rates in models.items():
