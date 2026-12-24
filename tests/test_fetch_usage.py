@@ -205,14 +205,17 @@ class QuotaTests(unittest.TestCase):
         self.remote()
         self.assertEqual(sorted(self.usage_reads()), ["a", "a", "b", "b"])
 
-    def test_two_instances_at_once_ask_each_account_once(self):
+    def two_instances(self):
         self.upstream_delay = 0.3
         script = Path(__file__).resolve().parents[1] / "package/contents/code/fetch_usage.py"
         env = dict(os.environ, HOME=self.tmp.name, XDG_CACHE_HOME=self.tmp.name)
         running = [subprocess.Popen(
             [sys.executable, "-I", "-B", str(script), "--no-claude", "--no-codex", "--no-gemini", "--proxy-url", self.url,
              "--proxy-key-file", str(self.key), "--max-age", "60"], env=env, stdout=subprocess.PIPE) for _ in range(2)]
-        outputs = [json.loads(p.communicate(timeout=30)[0]) for p in running]
+        return [json.loads(p.communicate(timeout=30)[0]) for p in running]
+
+    def test_two_instances_at_once_ask_each_account_once(self):
+        outputs = self.two_instances()
         self.assertEqual(sorted(self.usage_reads()), ["a", "b"])
         self.assertEqual(outputs[0]["providers"], outputs[1]["providers"])
         self.assertTrue(all(p["ok"] and p["windows"] for p in outputs[0]["providers"]))
@@ -279,6 +282,26 @@ class QuotaTests(unittest.TestCase):
         for _ in range(2):
             self.assertTrue(all(p["stale"] and not p["ok"] for p in self.remote("--max-age", "60")["providers"]))
         self.assertEqual(len(self.usage_reads()), 6)
+
+    def test_two_instances_at_once_share_a_failure(self):
+        self.upstream_status = 429
+        for reads in (["a", "b"], ["a", "a", "b", "b"]):
+            outputs = self.two_instances()
+            self.assertEqual(sorted(self.usage_reads()), reads)
+            self.assertEqual(outputs[0]["providers"], outputs[1]["providers"])
+            self.assertEqual({(p["ok"], p["errorCode"], p["errorDetail"]) for p in outputs[0]["providers"]},
+                             {(False, "http", "429")})
+
+    def test_shared_accounts_are_read_in_parallel(self):
+        together = threading.Barrier(17)
+
+        def read():
+            together.wait(timeout=5)
+            return {"plan": None, "windows": []}
+        with patch.object(usage, "CACHE_DIR", self.tmp.name), patch.object(
+                usage, "CACHE_FILE", str(Path(self.tmp.name) / "cache.json")), usage.ThreadPoolExecutor(17) as pool:
+            results = list(pool.map(lambda n: usage.run(("proxy:%d" % n, "", read), 60), range(17)))
+        self.assertEqual({error for _, _, _, error in results}, {None})
 
     def test_max_age_without_a_usable_cache_dir_still_asks_once(self):
         def broken(name):

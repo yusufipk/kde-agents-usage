@@ -1158,44 +1158,70 @@ def recent_result(pid, login, max_age):
     return None
 
 
-def fetch_and_store(pid, fn, login):
-    result = dict(fn(), fetchedAt=iso_from_epoch(time.time()), login=login)
+def recent_failure(path, login, started):
+    """The error another instance met after this run started, else None."""
+    try:
+        with open(path) as f:
+            last = json.load(f)
+        if last["login"] == login and started <= last["failedAt"] <= time.time():
+            code, detail = last["error"]
+            return code, detail
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def read_account(pid, fn, login):
+    """(result, None) with the result stored, or (None, (error code, detail))."""
+    try:
+        result = dict(fn(), fetchedAt=iso_from_epoch(time.time()), login=login)
+    except FetchError as e:
+        return None, (e.code, e.detail)
+    except ValueError:
+        # http.client quotes an invalid header value, i.e. the token, in its message.
+        return None, ("bad_credentials", None)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        return None, ("network", str(reason))
+    except Exception as e:  # never let one provider break the whole popup
+        return None, ("unknown", "%s: %s" % (type(e).__name__, e))
     try:
         # Other accounts and widget instances write the same file.
         with cache_lock("limits.lock"):
             write_json_atomic(CACHE_FILE, dict(load_cache(), **{pid: result}))
     except OSError:
         pass  # the read still counts for this run
-    return result
+    return result, None
 
 
-def fetch_shared(pid, fn, max_age):
-    """fn(), or what another widget instance got from it in the last max_age seconds."""
-    if max_age <= 0:
-        return fetch_and_store(pid, fn, login_hash(pid))
+def read_shared(pid, fn, max_age, started):
+    """read_account, or what another widget instance got from it: a result of the
+    last max_age seconds, or a failure since this run started."""
     # Held across the read, so an instance that starts at the same moment
-    # waits and then finds the result instead of sending the same requests.
-    slot = int(hashlib.sha256(pid.encode()).hexdigest(), 16) % CREDITS_LOCK_SLOTS
-    with cache_lock("limits-%d.lock" % slot):
+    # waits and then finds the answer instead of sending the same requests.
+    # One lock per account, so that different ones are read in parallel.
+    name = "limits-" + hashlib.sha256(pid.encode()).hexdigest()[:16]
+    failure = os.path.join(CACHE_DIR, name + ".failed.json")
+    with cache_lock(name + ".lock"):
         # Taken before the read: a login that changes meanwhile is asked again.
         login = login_hash(pid)
-        return recent_result(pid, login, max_age) or fetch_and_store(pid, fn, login)
+        result = recent_result(pid, login, max_age)
+        error = None if result else recent_failure(failure, login, started)
+        if not result and not error:
+            result, error = read_account(pid, fn, login)
+            if error:
+                try:
+                    write_json_atomic(failure, {"failedAt": time.time(), "login": login, "error": error})
+                except OSError:
+                    pass
+        return result, error
 
 
-def run(entry, max_age=0):
+def run(entry, max_age=0, started=0):
     pid, name, fn = entry[:3]
-    try:
-        return pid, name, fetch_shared(pid, fn, max_age), None
-    except FetchError as e:
-        return pid, name, None, (e.code, e.detail)
-    except ValueError:
-        # http.client quotes an invalid header value, i.e. the token, in its message.
-        return pid, name, None, ("bad_credentials", None)
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        reason = getattr(e, "reason", e)
-        return pid, name, None, ("network", str(reason))
-    except Exception as e:  # never let one provider break the whole popup
-        return pid, name, None, ("unknown", "%s: %s" % (type(e).__name__, e))
+    if max_age > 0:
+        return pid, name, *read_shared(pid, fn, max_age, started)
+    return pid, name, *read_account(pid, fn, login_hash(pid))
 
 
 def main():
@@ -1208,6 +1234,7 @@ def main():
     parser.add_argument("--max-age", type=float, default=0, metavar="SECONDS",
                         help="reuse an account's stored result up to this old instead of asking again")
     args = parser.parse_args()
+    started = time.time()
     panel_changed = False
     entries = [e for e in PROVIDERS if not getattr(args, "no_" + e[0])]
     proxy_error = None
@@ -1233,7 +1260,7 @@ def main():
             CLAUDE_GRANTS_URL, CLAUDE_HEADERS = profile["claudeGrantsUrl"], profile["claudeHeaders"]
             CODEX_HEADERS, CODEX_CREDIT_HEADERS = profile["codexHeaders"], profile["codexCreditHeaders"]
     with ThreadPoolExecutor(max(1, min(8, len(entries)))) as pool:
-        results = list(pool.map(lambda e: run(e, args.max_age), entries))
+        results = list(pool.map(lambda e: run(e, args.max_age, started), entries))
     cache = load_cache()
     account_metadata = {e[0]: e[3] for e in entries if len(e) > 3}
 
