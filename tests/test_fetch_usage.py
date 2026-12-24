@@ -233,6 +233,45 @@ class QuotaTests(unittest.TestCase):
             self.assertTrue(all(p["ok"] for p in self.remote("--max-age", "60")["providers"]))
             self.assertEqual(len(self.usage_reads()), 2 * i)
 
+    def test_recent_result_is_not_reused_for_another_local_login(self):
+        home = Path(self.tmp.name)
+        t3 = home / "acp_token.json"
+        logins = {"claude": home / "credentials.json", "codex": home / "auth.json", "gemini": home / "oauth_creds.json"}
+        reads = []
+
+        def source(pid):
+            def read():
+                if not logins[pid].exists():
+                    raise usage.FetchError(pid + "_no_login")
+                reads.append(pid)
+                return {"plan": "Plan %d" % len(reads), "windows": []}
+            return read
+
+        def poll(*flags):
+            reads.clear()
+            with patch.object(usage, "CLAUDE_CREDS", str(logins["claude"])), \
+                    patch.object(usage, "CODEX_AUTH", str(logins["codex"])), \
+                    patch.object(usage, "GEMINI_CREDS", str(logins["gemini"])), \
+                    patch.object(usage, "T3_ANTIGRAVITY_GLOB", str(t3)), \
+                    patch.object(usage, "PROVIDERS", [(pid, pid, source(pid)) for pid in logins]):
+                return self.invoke("--max-age", "60", *flags)["providers"]
+
+        for account in ("one", "two"):
+            for path in logins.values():
+                path.write_text(json.dumps({"token": "invented-" + account}))
+            first = poll()
+            self.assertEqual(sorted(reads), sorted(logins))
+            self.assertEqual(poll(), first)
+            self.assertEqual(reads, [])
+            self.assertFalse(any("login" in p for p in first))
+        t3.write_text(json.dumps({"client_id": "id", "client_secret": "invented", "refresh_token": "invented-three"}))
+        poll()
+        self.assertEqual(reads, ["gemini"])
+        logins["claude"].unlink()
+        signed_out = poll()[0]
+        self.assertEqual((signed_out["ok"], signed_out["errorCode"]), (False, "claude_no_login"))
+        self.assertNotIn("invented", (home / "cache.json").read_text())
+
     def test_failed_read_is_not_reused_as_live(self):
         self.remote("--max-age", "60")
         self.edit_cache(lambda entry: entry.update(fetchedAt=usage.iso_from_epoch(time.time() - 61)))

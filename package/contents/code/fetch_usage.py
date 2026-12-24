@@ -1129,21 +1129,37 @@ def cache_lock(name):
         yield
 
 
-def recent_result(pid, max_age):
+def login_hash(pid):
+    """Tells one login of a local source from the next, whose id stays the same.
+
+    None for a proxy account, whose id already contains it, and without a login.
+    """
+    creds = find_t3_antigravity_creds() if pid == "gemini" else None
+    path = {"claude": CLAUDE_CREDS, "codex": CODEX_AUTH, "gemini": GEMINI_CREDS}.get(pid)
+    if creds is None and path:
+        try:
+            with open(path, "rb") as f:
+                creds = f.read()
+        except OSError:
+            pass
+    return hashlib.sha256(repr(creds).encode()).hexdigest() if creds else None
+
+
+def recent_result(pid, login, max_age):
     """The stored result for pid if it is at most max_age seconds old, else None."""
     entry = load_cache().get(pid)
     try:
         age = time.time() - datetime.fromisoformat(entry["fetchedAt"]).timestamp()
         # A window that has reset since then has new numbers to fetch.
-        if 0 <= age <= max_age and all(expire_window(w) is w for w in entry["windows"]):
+        if entry.get("login") == login and 0 <= age <= max_age and all(expire_window(w) is w for w in entry["windows"]):
             return entry
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
     return None
 
 
-def fetch_and_store(pid, fn):
-    result = dict(fn(), fetchedAt=iso_from_epoch(time.time()))
+def fetch_and_store(pid, fn, login):
+    result = dict(fn(), fetchedAt=iso_from_epoch(time.time()), login=login)
     try:
         # Other accounts and widget instances write the same file.
         with cache_lock("limits.lock"):
@@ -1156,12 +1172,14 @@ def fetch_and_store(pid, fn):
 def fetch_shared(pid, fn, max_age):
     """fn(), or what another widget instance got from it in the last max_age seconds."""
     if max_age <= 0:
-        return fetch_and_store(pid, fn)
+        return fetch_and_store(pid, fn, login_hash(pid))
     # Held across the read, so an instance that starts at the same moment
     # waits and then finds the result instead of sending the same requests.
     slot = int(hashlib.sha256(pid.encode()).hexdigest(), 16) % CREDITS_LOCK_SLOTS
     with cache_lock("limits-%d.lock" % slot):
-        return recent_result(pid, max_age) or fetch_and_store(pid, fn)
+        # Taken before the read: a login that changes meanwhile is asked again.
+        login = login_hash(pid)
+        return recent_result(pid, login, max_age) or fetch_and_store(pid, fn, login)
 
 
 def run(entry, max_age=0):
@@ -1228,6 +1246,7 @@ def main():
             providers.append({"id": pid, "name": name, "ok": False, "stale": True, "errorCode": error[0], "errorDetail": error[1], **cached})
         else:
             providers.append({"id": pid, "name": name, "ok": False, "stale": False, "errorCode": error[0], "errorDetail": error[1], "plan": None, "windows": []})
+        providers[-1].pop("login", None)
         # Identity comes from discovery even when the first quota request fails.
         providers[-1].update(account_metadata.get(pid, {}))
         if panel_changed:
