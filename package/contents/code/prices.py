@@ -145,21 +145,29 @@ def _write(path, obj):
         raise
 
 
-def load(cache_dir):
-    """Return (lookup function, date the prices are from)."""
-    path = os.path.join(cache_dir, "prices-v3.json")
-    for old in ("prices.json", "prices-v2.json"):
-        try:
-            os.unlink(os.path.join(cache_dir, old))
-        except OSError:
-            pass
+def _stored(path):
     try:
         with open(path) as f:
             stored = json.load(f)
-        if not isinstance(stored, dict):
-            stored = {}
     except (OSError, ValueError):
         stored = {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _models(stored):
+    return stored.get("models") if isinstance(stored.get("models"), dict) else {}
+
+
+def load(cache_dir):
+    """Return (lookup function, date the prices are from)."""
+    path = os.path.join(cache_dir, "prices-v3.json")
+    stored = _stored(path)
+    if _models(stored):  # until then the older list is the fallback
+        for old in ("prices.json", "prices-v2.json"):
+            try:
+                os.unlink(os.path.join(cache_dir, old))
+            except OSError:
+                pass
 
     now = time.time()
 
@@ -170,7 +178,7 @@ def load(cache_dir):
 
     fetched_at = stamp(stored.get("fetchedAt"))
     tried_at = stamp(stored.get("triedAt"))
-    models = stored.get("models") if isinstance(stored.get("models"), dict) else {}
+    models = _models(stored)
     if now - fetched_at > FETCH_EVERY and now - tried_at > RETRY_AFTER:
         try:
             fresh = _fetch()
@@ -183,6 +191,10 @@ def load(cache_dir):
             _write(path, {"fetchedAt": fetched_at, "triedAt": now, "models": models})
         except OSError:
             pass
+    if not models:
+        # Same format, it only lacks the names listed with a gemini/ prefix.
+        stored = _stored(os.path.join(cache_dir, "prices-v2.json"))
+        models, fetched_at = _models(stored), stamp(stored.get("fetchedAt"))
 
     live = {}
     for name, rates in models.items():
