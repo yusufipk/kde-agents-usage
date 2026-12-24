@@ -55,6 +55,9 @@ PlasmoidItem {
                 + " --proxy-key-file " + shellQuote(Plasmoid.configuration.proxyKeyFile);
         return cmd;
     }
+    // Every instance of the widget polls on its own, so a refresh nobody asked
+    // for by hand takes over what another one fetched in the last minute.
+    readonly property string sharedCommand: command + " --max-age 60"
     readonly property bool hasSources: Plasmoid.configuration.claudeEnabled
         || Plasmoid.configuration.codexEnabled || Plasmoid.configuration.geminiEnabled
         || Plasmoid.configuration.proxyEnabled
@@ -69,7 +72,7 @@ PlasmoidItem {
 
     Component.onCompleted: {
         ready = true;
-        refresh();
+        refresh(true);
     }
 
     function refreshTokens() {
@@ -95,11 +98,11 @@ PlasmoidItem {
         }
     }
 
-    function refresh() {
+    function refresh(shared) {
         if (loading)
             return;
         loading = true;
-        executable.connectSource(command);
+        executable.connectSource(shared ? sharedCommand : command);
     }
 
     P5Support.DataSource {
@@ -110,7 +113,7 @@ PlasmoidItem {
             disconnectSource(source);
             root.loading = false;
             // A settings change can arrive while the previous fetch is running.
-            if (source !== root.command) {
+            if (source !== root.command && source !== root.sharedCommand) {
                 root.refresh();
                 return;
             }
@@ -129,7 +132,7 @@ PlasmoidItem {
         repeat: true
         triggeredOnStart: true
         onTriggered: {
-            root.refresh();
+            root.refresh(true);
             root.refreshTokens();
         }
     }
@@ -137,7 +140,7 @@ PlasmoidItem {
     // Refresh whenever the popup opens so the numbers are current on click.
     onExpandedChanged: {
         if (expanded) {
-            refresh();
+            refresh(true);
             refreshTokens();
         }
     }

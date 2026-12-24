@@ -7,9 +7,13 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -44,6 +48,7 @@ class QuotaTests(unittest.TestCase):
         self.legacy = False
         self.bad_auth = False
         self.upstream_status = 200
+        self.upstream_delay = 0
         self.grants_status = 200
         self.panel_requests = 0
         self.credits_status = 200
@@ -85,6 +90,7 @@ class QuotaTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 case.calls.append((self.path, body, self.headers.get("Authorization")))
+                time.sleep(case.upstream_delay)
                 if body["url"] == usage.CODEX_CREDITS_URL:
                     self.reply(200, {"status_code": case.credits_status, "body": json.dumps({
                         "credits": [{"reset_type": "codex_rate_limits", "status": "available",
@@ -135,9 +141,19 @@ class QuotaTests(unittest.TestCase):
             usage.main()
             return json.loads(out.getvalue())
 
-    def remote(self):
+    def remote(self, *flags):
         return self.invoke("--no-claude", "--no-codex", "--no-gemini", "--proxy-url", self.url,
-                           "--proxy-key-file", str(self.key))
+                           "--proxy-key-file", str(self.key), *flags)
+
+    def usage_reads(self):
+        return [b["authIndex"] for _, b, _ in self.calls if b and b["url"] in (usage.CLAUDE_USAGE_URL, usage.CODEX_USAGE_URL)]
+
+    def edit_cache(self, change):
+        cache = Path(self.tmp.name) / "cache.json"
+        data = json.loads(cache.read_text())
+        for entry in data.values():
+            change(entry)
+        cache.write_text(json.dumps(data))
 
     def test_v8_accounts_quotas_and_token_substitution(self):
         providers = self.remote()["providers"]
@@ -178,6 +194,69 @@ class QuotaTests(unittest.TestCase):
         after = self.remote()["providers"]
         self.assertTrue(all(p["stale"] and not p["ok"] for p in after))
         self.assertEqual(before[0]["windows"], after[0]["windows"])
+
+    def test_recent_result_is_reused_only_with_max_age(self):
+        before = self.remote("--max-age", "60")["providers"]
+        after = self.remote("--max-age", "60")["providers"]
+        self.assertEqual(sorted(self.usage_reads()), ["a", "b"])
+        self.assertEqual(before, after)
+        self.assertTrue(all(p["ok"] and not p["stale"] for p in after))
+        # The refresh button passes no --max-age.
+        self.remote()
+        self.assertEqual(sorted(self.usage_reads()), ["a", "a", "b", "b"])
+
+    def test_two_instances_at_once_ask_each_account_once(self):
+        self.upstream_delay = 0.3
+        script = Path(__file__).resolve().parents[1] / "package/contents/code/fetch_usage.py"
+        env = dict(os.environ, HOME=self.tmp.name, XDG_CACHE_HOME=self.tmp.name)
+        running = [subprocess.Popen(
+            [sys.executable, "-I", "-B", str(script), "--no-claude", "--no-codex", "--no-gemini", "--proxy-url", self.url,
+             "--proxy-key-file", str(self.key), "--max-age", "60"], env=env, stdout=subprocess.PIPE) for _ in range(2)]
+        outputs = [json.loads(p.communicate(timeout=30)[0]) for p in running]
+        self.assertEqual(sorted(self.usage_reads()), ["a", "b"])
+        self.assertEqual(outputs[0]["providers"], outputs[1]["providers"])
+        self.assertTrue(all(p["ok"] and p["windows"] for p in outputs[0]["providers"]))
+
+    def test_result_is_not_reused_when_old_undated_or_reset_since(self):
+        def set_time(value):
+            return lambda entry: entry.update(fetchedAt=value)
+        self.remote("--max-age", "60")
+        for i, change in enumerate((
+                set_time(usage.iso_from_epoch(time.time() - 61)),
+                set_time(usage.iso_from_epoch(time.time() + 3600)),
+                set_time("yesterday"),
+                set_time(None),
+                lambda entry: entry.pop("fetchedAt"),
+                lambda entry: entry.update(windows=["broken"]),
+                lambda entry: entry["windows"][0].update(resetsAt=usage.iso_from_epoch(time.time() - 1))), 2):
+            self.edit_cache(change)
+            self.assertTrue(all(p["ok"] for p in self.remote("--max-age", "60")["providers"]))
+            self.assertEqual(len(self.usage_reads()), 2 * i)
+
+    def test_failed_read_is_not_reused_as_live(self):
+        self.remote("--max-age", "60")
+        self.edit_cache(lambda entry: entry.update(fetchedAt=usage.iso_from_epoch(time.time() - 61)))
+        self.upstream_status = 503
+        for _ in range(2):
+            self.assertTrue(all(p["stale"] and not p["ok"] for p in self.remote("--max-age", "60")["providers"]))
+        self.assertEqual(len(self.usage_reads()), 6)
+
+    def test_max_age_without_a_usable_cache_dir_still_asks_once(self):
+        def broken(name):
+            raise PermissionError(13, "denied")
+        with patch.object(usage, "credits_lock", broken):
+            self.assertTrue(all(p["ok"] and p["windows"] for p in self.remote("--max-age", "60")["providers"]))
+        self.assertEqual(sorted(self.usage_reads()), ["a", "b"])
+
+    def test_network_error_under_the_lock_is_reported_once(self):
+        reads = []
+
+        def unreachable():
+            reads.append(1)
+            raise usage.urllib.error.URLError("no route")
+        with patch.object(usage, "PROVIDERS", [("claude", "Claude", unreachable)]):
+            p = self.invoke("--max-age", "60")["providers"][0]
+        self.assertEqual((p["errorCode"], p["errorDetail"], len(reads)), ("network", "no route", 1))
 
     def test_no_sources_does_not_use_cached_providers_or_local_auth(self):
         self.remote()

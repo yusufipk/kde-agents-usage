@@ -7,8 +7,8 @@ rate-limit windows. Stdlib only, so the plasmoid needs nothing beyond python3.
 
 Output: {"fetchedAt": ISO, "providers": [Provider, ...]} where a Provider is
 {id, name, plan, ok, stale, errorCode, errorDetail,
-windows: [{key, model, usedPercent, resetsAt}], resetCredits, resetCreditsEndAt},
-where resetCredits is how many manual limit resets the account has left and
+windows: [{key, model, usedPercent, resetsAt}], resetCredits, resetCreditsEndAt,
+fetchedAt}, where resetCredits is how many manual limit resets the account has left and
 resetCreditsEndAt when the earliest of them expires (both null when the service
 does not report them). Error codes and window keys
 are turned into localised text by the QML side.
@@ -18,6 +18,7 @@ previous numbers with stale=true.
 
 import base64
 import argparse
+import contextlib
 import fcntl
 import glob
 import hashlib
@@ -1111,15 +1112,62 @@ def expire_reset_credits(result):
 def load_cache():
     try:
         with open(CACHE_FILE) as f:
-            return json.load(f)
+            cache = json.load(f)
     except (OSError, ValueError):
-        return {}
+        cache = {}
+    return cache if isinstance(cache, dict) else {}
 
 
-def run(entry):
+@contextlib.contextmanager
+def cache_lock(name):
+    """credits_lock, or no lock at all when the cache dir is unusable."""
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(credits_lock(name))
+        except OSError:
+            pass
+        yield
+
+
+def recent_result(pid, max_age):
+    """The stored result for pid if it is at most max_age seconds old, else None."""
+    entry = load_cache().get(pid)
+    try:
+        age = time.time() - datetime.fromisoformat(entry["fetchedAt"]).timestamp()
+        # A window that has reset since then has new numbers to fetch.
+        if 0 <= age <= max_age and all(expire_window(w) is w for w in entry["windows"]):
+            return entry
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def fetch_and_store(pid, fn):
+    result = dict(fn(), fetchedAt=iso_from_epoch(time.time()))
+    try:
+        # Other accounts and widget instances write the same file.
+        with cache_lock("limits.lock"):
+            write_json_atomic(CACHE_FILE, dict(load_cache(), **{pid: result}))
+    except OSError:
+        pass  # the read still counts for this run
+    return result
+
+
+def fetch_shared(pid, fn, max_age):
+    """fn(), or what another widget instance got from it in the last max_age seconds."""
+    if max_age <= 0:
+        return fetch_and_store(pid, fn)
+    # Held across the read, so an instance that starts at the same moment
+    # waits and then finds the result instead of sending the same requests.
+    slot = int(hashlib.sha256(pid.encode()).hexdigest(), 16) % CREDITS_LOCK_SLOTS
+    with cache_lock("limits-%d.lock" % slot):
+        return recent_result(pid, max_age) or fetch_and_store(pid, fn)
+
+
+def run(entry, max_age=0):
     pid, name, fn = entry[:3]
     try:
-        return pid, name, fn(), None
+        return pid, name, fetch_shared(pid, fn, max_age), None
     except FetchError as e:
         return pid, name, None, (e.code, e.detail)
     except ValueError:
@@ -1139,8 +1187,9 @@ def main():
     parser.add_argument("--no-gemini", action="store_true")
     parser.add_argument("--proxy-url")
     parser.add_argument("--proxy-key-file", default="")
+    parser.add_argument("--max-age", type=float, default=0, metavar="SECONDS",
+                        help="reuse an account's stored result up to this old instead of asking again")
     args = parser.parse_args()
-    cache = load_cache()
     panel_changed = False
     entries = [e for e in PROVIDERS if not getattr(args, "no_" + e[0])]
     proxy_error = None
@@ -1166,13 +1215,13 @@ def main():
             CLAUDE_GRANTS_URL, CLAUDE_HEADERS = profile["claudeGrantsUrl"], profile["claudeHeaders"]
             CODEX_HEADERS, CODEX_CREDIT_HEADERS = profile["codexHeaders"], profile["codexCreditHeaders"]
     with ThreadPoolExecutor(max(1, min(8, len(entries)))) as pool:
-        results = list(pool.map(run, entries))
+        results = list(pool.map(lambda e: run(e, args.max_age), entries))
+    cache = load_cache()
     account_metadata = {e[0]: e[3] for e in entries if len(e) > 3}
 
     providers = []
     for pid, name, result, error in results:
         if result is not None:
-            cache[pid] = result
             providers.append({"id": pid, "name": name, "ok": True, "stale": False, "errorCode": None, "errorDetail": None, **result})
         elif pid in cache:
             cached = dict(expire_reset_credits(cache[pid]), windows=[expire_window(w) for w in cache[pid].get("windows", [])])
@@ -1189,8 +1238,6 @@ def main():
                           "errorCode": proxy_error[0], "errorDetail": proxy_error[1], "plan": None, "windows": []})
 
     try:
-        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-        write_json_atomic(CACHE_FILE, cache)
         # Pre-localisation cache file, superseded by limits-v2.json.
         if os.path.exists(os.path.join(CACHE_DIR, "last.json")):
             os.unlink(os.path.join(CACHE_DIR, "last.json"))
