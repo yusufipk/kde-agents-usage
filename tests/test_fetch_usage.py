@@ -236,6 +236,19 @@ class QuotaTests(unittest.TestCase):
             self.assertTrue(all(p["ok"] for p in self.remote("--max-age", "60")["providers"]))
             self.assertEqual(len(self.usage_reads()), 2 * i)
 
+    def test_output_time_is_that_of_the_oldest_live_result(self):
+        self.remote("--max-age", "60")
+        ages = iter((20, 40))
+        self.edit_cache(lambda entry: entry.update(fetchedAt=usage.iso_from_epoch(time.time() - next(ages))))
+        reused = self.remote("--max-age", "60")
+        self.assertEqual(reused["fetchedAt"], min(p["fetchedAt"] for p in reused["providers"]))
+        self.assertAlmostEqual(time.time() - usage.parse_utc(reused["fetchedAt"]).timestamp(), 40, delta=5)
+        # Old numbers after a failed read are marked stale and do not count.
+        self.upstream_status = 503
+        failed = self.remote()
+        self.assertTrue(all(p["stale"] for p in failed["providers"]))
+        self.assertAlmostEqual(time.time() - usage.parse_utc(failed["fetchedAt"]).timestamp(), 0, delta=5)
+
     def test_recent_result_is_not_reused_for_another_local_login(self):
         home = Path(self.tmp.name)
         t3 = home / "acp_token.json"

@@ -137,7 +137,7 @@ PlasmoidItem {
         }
     }
 
-    // Refresh whenever the popup opens so the numbers are current on click.
+    // Refresh whenever the popup opens so the numbers are at most a minute old.
     onExpandedChanged: {
         if (expanded) {
             refresh(true);

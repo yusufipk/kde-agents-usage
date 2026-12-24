@@ -13,7 +13,8 @@ resetCreditsEndAt when the earliest of them expires (both null when the service
 does not report them). Error codes and window keys
 are turned into localised text by the QML side.
 The last good result per provider is cached, so a failed fetch still shows the
-previous numbers with stale=true.
+previous numbers with stale=true. The outer fetchedAt is that of the oldest live
+result, or the time of the run when there is none.
 """
 
 import base64
@@ -1290,7 +1291,9 @@ def main():
     except OSError:
         pass
 
-    print(json.dumps({"fetchedAt": datetime.now(timezone.utc).isoformat(), "providers": providers}, ensure_ascii=False))
+    # The popup shows this as the time of its numbers, so the oldest live one counts.
+    fetched_at = min((p["fetchedAt"] for p in providers if p["ok"]), default=iso_from_epoch(time.time()))
+    print(json.dumps({"fetchedAt": fetched_at, "providers": providers}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
